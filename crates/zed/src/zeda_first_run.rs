@@ -32,10 +32,12 @@ fn zed_config_dir(zeda_config_dir: &Path) -> Option<PathBuf> {
     (dir != zeda_config_dir).then_some(dir)
 }
 
-/// Copies Zed's configuration into Zeda's config directory if that directory
-/// doesn't exist yet. Must run before anything creates the config directory.
+/// Copies Zed's configuration into Zeda's config directory if Zeda has no
+/// settings yet. Other files may already be there (e.g. a prompt library
+/// created before the first real launch), so a missing settings file, not a
+/// missing directory, marks the first run. Existing files are never replaced.
 pub fn import_zed_config_on_first_run(zeda_config_dir: &Path) {
-    if zeda_config_dir.exists() {
+    if zeda_config_dir.join("settings.json").exists() {
         return;
     }
     let Some(zed_config_dir) = zed_config_dir(zeda_config_dir) else {
@@ -59,7 +61,7 @@ fn import_config(from: &Path, to: &Path) -> io::Result<()> {
         let target = to.join(entry);
         if source.is_dir() {
             copy_dir(&source, &target)?;
-        } else if source.is_file() {
+        } else if source.is_file() && !target.exists() {
             fs::copy(&source, &target)?;
         }
     }
@@ -74,7 +76,7 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
         let target = to.join(entry.file_name());
         if file_type.is_dir() {
             copy_dir(&entry.path(), &target)?;
-        } else if file_type.is_file() {
+        } else if file_type.is_file() && !target.exists() {
             fs::copy(entry.path(), &target)?;
         }
     }
@@ -94,6 +96,8 @@ mod tests {
         fs::write(zed.join("settings.json"), "{\"vim_mode\": true}").unwrap();
         fs::write(zed.join("themes/my.json"), "{}").unwrap();
         fs::write(zed.join("settings_backup.json"), "{}").unwrap();
+        // Something created Zeda's config directory before the first launch.
+        fs::create_dir_all(zeda.join("prompts")).unwrap();
 
         import_zed_config_on_first_run(&zeda);
         assert_eq!(
