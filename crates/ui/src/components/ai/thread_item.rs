@@ -412,7 +412,8 @@ impl RenderOnce for ThreadItem {
         let show_tooltip = matches!(
             self.status,
             AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
-        );
+        ) || (self.status == AgentThreadStatus::Unconfirmed
+            && self.status_message.is_some());
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -645,6 +646,15 @@ impl RenderOnce for ThreadItem {
                                 .clone()
                                 .unwrap_or_else(|| "Waiting for Confirmation".into()),
                         ))
+                        .into_any_element(),
+                    AgentThreadStatus::Unconfirmed => h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::Info)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(Label::new(status_message.clone().unwrap_or_default()))
                         .into_any_element(),
                     _ => gpui::Empty.into_any_element(),
                 }))

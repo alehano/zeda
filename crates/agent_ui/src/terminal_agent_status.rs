@@ -162,15 +162,30 @@ pub struct TerminalAgentState {
     /// sessions (e.g. a nested `claude -p` started by a tool call) are ignored
     /// while this session is busy.
     pub session_id: Option<String>,
+    /// When the agent last reported anything, even without a status change.
+    pub last_event_at: DateTime<Utc>,
+    /// Whether the terminal title showed a busy glyph during the current turn.
+    saw_busy_title: bool,
 }
+
+/// The glyph Claude Code puts in front of the terminal title while idle.
+/// During a turn it animates a spinner there instead.
+const CLAUDE_CODE_IDLE_TITLE_GLYPH: &str = "\u{2733}";
+
+/// How long the agent may stay silent while working before the sidebar
+/// flags it: a hung tool, a lost hook, or an interrupt we missed.
+pub const STALLED_AFTER: chrono::Duration = chrono::Duration::minutes(5);
 
 impl Default for TerminalAgentState {
     fn default() -> Self {
+        let now = Utc::now();
         Self {
             status: TerminalAgentStatus::Idle,
-            changed_at: Utc::now(),
+            changed_at: now,
             message: None,
             session_id: None,
+            last_event_at: now,
+            saw_busy_title: false,
         }
     }
 }
@@ -242,11 +257,13 @@ impl TerminalAgentState {
             _ => return false,
         };
 
+        self.last_event_at = now;
         if self.status == status && self.message == message {
             return false;
         }
         if self.status != status {
             self.changed_at = now;
+            self.saw_busy_title = false;
         }
         self.status = status;
         self.message = message;
@@ -339,9 +356,66 @@ pub fn add_claude_code_hooks(settings_json: &str) -> anyhow::Result<Option<Strin
     Ok(Some(output))
 }
 
+impl TerminalAgentState {
+    /// Tracks the terminal title's leading glyph. Returns `true` when the
+    /// title went back to Claude Code's idle glyph during a turn, which is
+    /// how an interrupted turn (Esc) looks: Claude Code fires no hook for it.
+    pub fn observe_title_prefix(&mut self, prefix: Option<&str>) -> bool {
+        if self.status != TerminalAgentStatus::Working {
+            return false;
+        }
+        let is_idle_glyph =
+            prefix.is_some_and(|prefix| prefix.trim() == CLAUDE_CODE_IDLE_TITLE_GLYPH);
+        if is_idle_glyph {
+            self.saw_busy_title
+        } else {
+            if prefix.is_some() {
+                self.saw_busy_title = true;
+            }
+            false
+        }
+    }
+
+    /// Ends a turn that stopped without a `Stop` hook. Returns `true` if the
+    /// status changed.
+    pub fn mark_interrupted(&mut self, now: DateTime<Utc>) -> bool {
+        if self.status != TerminalAgentStatus::Working {
+            return false;
+        }
+        self.status = TerminalAgentStatus::Idle;
+        self.message = None;
+        self.changed_at = now;
+        self.saw_busy_title = false;
+        true
+    }
+
+    /// Whether the agent is supposedly working but has been silent for long.
+    pub fn is_stalled(&self, now: DateTime<Utc>) -> bool {
+        self.status == TerminalAgentStatus::Working && now - self.last_event_at > STALLED_AFTER
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_interrupt_detection_from_title() {
+        let mut state = TerminalAgentState::default();
+        // Titles before the turn starts don't matter.
+        assert!(!state.observe_title_prefix(Some("\u{2733}")));
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#,
+        );
+        // The idle glyph alone, without a spinner first, is not an interrupt.
+        assert!(!state.observe_title_prefix(Some("\u{2733}")));
+        assert!(!state.observe_title_prefix(Some("\u{2810}")));
+        assert!(state.observe_title_prefix(Some("\u{2733}")));
+        assert!(state.mark_interrupted(Utc::now()));
+        assert_eq!(state.status, TerminalAgentStatus::Idle);
+        assert!(!state.mark_interrupted(Utc::now()));
+    }
 
     #[test]
     fn test_parse_hook_message() {

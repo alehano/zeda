@@ -4895,8 +4895,10 @@ async fn test_attention_section_orders_and_cycles_agents(cx: &mut TestAppContext
                 .contents
                 .attention
                 .iter()
-                .map(|item| match &item.entry {
-                    ListEntry::Terminal(terminal) => terminal.metadata.display_title().to_string(),
+                .map(|item| match &item.target {
+                    AttentionTarget::Local(ListEntry::Terminal(terminal)) => {
+                        terminal.metadata.display_title().to_string()
+                    }
                     _ => String::new(),
                 })
                 .collect::<Vec<_>>()
@@ -4972,6 +4974,41 @@ async fn test_pinned_projects_come_first_and_keep_colors(cx: &mut TestAppContext
         header_keys(cx)[1].1,
         last_label,
         "unpinning restores the order"
+    );
+}
+
+#[test]
+fn test_away_summary_counts_only_changes_while_away() {
+    let left_at = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 12, 0, 0).unwrap();
+    let item = |reason, minutes: i64| AttentionItem {
+        target: AttentionTarget::Local(ListEntry::ProjectHeader {
+            key: ProjectGroupKey::new(None, PathList::default()),
+            label: "p".into(),
+            highlight_positions: Vec::new(),
+            has_running_threads: false,
+            waiting_thread_count: 0,
+            has_notifications: false,
+            is_active: false,
+            has_threads: false,
+        }),
+        project_label: "p".into(),
+        reason,
+        since: left_at + chrono::Duration::minutes(minutes),
+    };
+    let attention = vec![
+        item(AttentionReason::Waiting, 3),
+        item(AttentionReason::Finished, 5),
+        item(AttentionReason::Finished, 7),
+        // Already waiting before the user left: not news.
+        item(AttentionReason::Waiting, -10),
+    ];
+    assert_eq!(
+        away_summary(&attention, left_at).as_deref(),
+        Some("While you were away: 2 finished, 1 waiting for you")
+    );
+    assert_eq!(
+        away_summary(&attention, left_at + chrono::Duration::hours(1)),
+        None
     );
 }
 

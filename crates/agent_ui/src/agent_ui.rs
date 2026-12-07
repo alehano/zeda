@@ -75,8 +75,9 @@ use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
     AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, ClaudeCodeHooksOnboarding,
-    ClaudeCodeHooksStatus, TerminalId, ThreadTitleRegenerationResult, handle_terminal_agent_hook,
-    refresh_claude_code_hooks_status, start_terminal_agent_hook_listener,
+    ClaudeCodeHooksStatus, TerminalAttentionChanged, TerminalId, TerminalInAnyWindow,
+    ThreadTitleRegenerationResult, handle_terminal_agent_hook, refresh_claude_code_hooks_status,
+    reveal_terminal_in_window, start_terminal_agent_hook_listener, terminals_in_all_windows,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;

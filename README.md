@@ -24,7 +24,7 @@ Stock Zed only knows that a terminal exists. Zeda knows what the agent inside it
 
 Status is reported by the agent itself through lifecycle hooks, not guessed from terminal output, so it is exact. Subagents and nested agents (e.g. `claude -p` run from a tool call) don't overwrite the status of the main agent.
 
-**Setup (Claude Code):** run `agent: install claude code status hooks` from the command palette once. It adds a hook to `~/.claude/settings.json` that forwards Claude Code's lifecycle events to Zeda. The hook does nothing outside of Zeda's agent panel terminals, never prints anything and never fails, so it is safe to keep when you also use other editors. Restart running Claude Code sessions afterwards. Open agents with "New Terminal" in the agent panel.
+**Setup (Claude Code):** click "Install Hooks" in the sidebar banner, or run `agent: install claude code status hooks` from the command palette, once. It adds a hook to `~/.claude/settings.json` that forwards Claude Code's lifecycle events to Zeda. The hook does nothing outside of Zeda's agent panel terminals, never prints anything and never fails, so it is safe to keep when you also use other editors. Restart running Claude Code sessions afterwards. Open agents with "New Terminal" in the agent panel.
 
 <details>
 <summary>How it works</summary>
@@ -51,12 +51,23 @@ Build and install on macOS:
 ./script/bundle-mac -i   # builds a release bundle and installs /Applications/Zeda.app
 ```
 
-### Roadmap
+**Needs Attention**
 
-1. ~~Live agent status in the sidebar~~ (done)
-2. A "Needs attention" section above all projects (waiting first, then errors, then unseen finishes), keyboard shortcuts to jump to the next agent that needs you, and an install button in the UI.
-3. Pinned projects on top and per-project colors.
-4. One attention list across all windows, OSC 9/777 notifications as a fallback for agents without hooks, stuck-agent detection, a "while you were away" digest.
+Above all projects, the sidebar lists every agent that needs you, in every window: agents waiting for your answer (longest wait first), failed turns, and agents that finished while you were elsewhere (newest first). Each row names its project; agents from other windows are marked and open their window on click.
+
+- `cmd-alt-]` / `cmd-alt-[` (`ctrl-alt-shift-]` / `[` on Linux and Windows) jump to the next / previous agent that needs attention, from anywhere in the window.
+- Coming back to Zeda after a few minutes away shows a summary, e.g. "While you were away: 2 finished, 1 waiting for you".
+- Pressing Esc in Claude Code ends the turn without a hook; Zeda notices it from the terminal title and stops showing the agent as working. An agent that reports nothing for 5 minutes while working is flagged, in case it hung.
+
+**Pinned and colored projects**
+
+Right-click a project header to pin it to the top or give it one of eight colors. Pinned projects come first; everything else keeps your manual order, so rows never jump around when an agent changes state. The color marks the header and every row of the project. Pins and colors follow the project into every window.
+
+### Not done (yet)
+
+- OSC 9 / 777 terminal notifications as a fallback for agents without hooks. The terminal parser Zed uses drops these sequences, so this needs a parser patch.
+- Status for agents in remote (SSH) projects.
+- Hooks for other CLI agents (e.g. Codex's `notify` program).
 
 ### Staying in sync with Zed
 

@@ -23,9 +23,9 @@ use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo,
     AgentThreadSource, ArchiveSelectedThread, ClaudeCodeHooksOnboarding, ClaudeCodeHooksStatus,
     CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, InstallClaudeCodeStatusHooks,
-    NewTerminalThread, NewThread, RenameSelectedThread, TerminalAgentStatus, TerminalId, ThreadId,
-    ThreadImportModal, ThreadTitleRegenerationResult, channels_with_threads,
-    import_threads_from_other_channels,
+    NewTerminalThread, NewThread, RenameSelectedThread, TerminalAgentStatus,
+    TerminalAttentionChanged, TerminalId, ThreadId, ThreadImportModal,
+    ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
@@ -35,10 +35,10 @@ use feature_flags::{
     FeatureFlagAppExt as _,
 };
 use gpui::{
-    Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
-    FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
-    TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
-    linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, AnyWindowHandle, App, ClickEvent, Context, Decorations, DismissEvent,
+    Entity, EntityId, FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render,
+    SharedString, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle,
+    linear_color_stop, linear_gradient, list, prelude::*, px,
 };
 use itertools::Itertools;
 use language_model::LanguageModelRegistry;
@@ -374,12 +374,27 @@ struct TerminalEntry {
     agent_status: TerminalAgentStatus,
     agent_status_changed_at: DateTime<Utc>,
     agent_status_message: Option<SharedString>,
+    agent_stalled: bool,
     highlight_positions: Vec<usize>,
 }
 
 impl TerminalEntry {
+    /// The tooltip for the row's status icon.
+    fn status_message(&self) -> Option<SharedString> {
+        if self.agent_stalled {
+            let minutes = (Utc::now() - self.agent_status_changed_at).num_minutes();
+            return Some(
+                format!("Working for {minutes}m without any activity from the agent. It may be stuck or was interrupted.").into(),
+            );
+        }
+        self.agent_status_message.clone()
+    }
+
     /// How the agent running in this terminal is shown in the sidebar.
     fn thread_status(&self) -> AgentThreadStatus {
+        if self.agent_stalled {
+            return AgentThreadStatus::Unconfirmed;
+        }
         match self.agent_status {
             TerminalAgentStatus::Working => AgentThreadStatus::Running,
             TerminalAgentStatus::WaitingForInput => AgentThreadStatus::WaitingForConfirmation,
@@ -529,11 +544,28 @@ enum AttentionReason {
 /// An agent in the "Needs attention" section, across all project groups.
 #[derive(Clone)]
 struct AttentionItem {
-    /// The same row the project tree shows for this agent.
-    entry: ListEntry,
+    target: AttentionTarget,
     project_label: SharedString,
     reason: AttentionReason,
     since: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+enum AttentionTarget {
+    /// The same row the project tree of this window shows for the agent.
+    Local(ListEntry),
+    /// A terminal agent in another window.
+    OtherWindow(OtherWindowAgent),
+}
+
+#[derive(Clone)]
+struct OtherWindowAgent {
+    terminal_id: TerminalId,
+    title: SharedString,
+    status: AgentThreadStatus,
+    status_message: Option<SharedString>,
+    window: AnyWindowHandle,
+    panel: WeakEntity<AgentPanel>,
 }
 
 impl AttentionItem {
@@ -546,7 +578,10 @@ impl AttentionItem {
     }
 
     fn is_same_agent(&self, active: &ActiveEntry) -> bool {
-        active.matches_entry(&self.entry)
+        match &self.target {
+            AttentionTarget::Local(entry) => active.matches_entry(entry),
+            AttentionTarget::OtherWindow(_) => false,
+        }
     }
 }
 
@@ -1031,6 +1066,11 @@ pub struct Sidebar {
     /// Re-renders rows that show how long an agent has been working or
     /// waiting, so the elapsed time stays current.
     _agent_status_clock: Task<()>,
+    /// The window this sidebar lives in, to tell its agents from those of
+    /// other windows.
+    window_handle: Option<AnyWindowHandle>,
+    /// When the window lost focus, for the "while you were away" summary.
+    window_deactivated_at: Option<DateTime<Utc>>,
     /// For the thread import banners, if there is just one we show "Import
     /// Threads" but if we are showing both the external agents and other
     /// channels import banners then we change the text to disambiguate the
@@ -1058,6 +1098,14 @@ impl Sidebar {
             AgentSettings::get_global(cx).threads_sidebar.default_width;
         cx.observe_global::<ClaudeCodeHooksStatus>(|_, cx| cx.notify())
             .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.on_window_activation_changed(window.is_window_active(), cx);
+        })
+        .detach();
+        cx.observe_global::<TerminalAttentionChanged>(|this, cx| {
+            this.schedule_update_entries(false, cx)
+        })
+        .detach();
         ProjectGroupPrefs::init(cx);
         cx.observe_global::<ProjectGroupPrefs>(|this, cx| this.schedule_update_entries(false, cx))
             .detach();
@@ -1213,6 +1261,8 @@ impl Sidebar {
             _draft_editor_observations: Vec::new(),
             update_task: None,
             _agent_status_clock: Self::spawn_agent_status_clock(cx),
+            window_handle: Some(window.window_handle()),
+            window_deactivated_at: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
         }
@@ -1232,7 +1282,14 @@ impl Sidebar {
                             }
                             ListEntry::ProjectHeader { .. } | ListEntry::Thread(_) => false,
                         });
-                    if shows_agent_status_time {
+                    // A working agent may have stalled since the last rebuild.
+                    let has_working_agent = this.contents.entries.iter().any(|entry| {
+                        matches!(entry, ListEntry::Terminal(terminal)
+                            if terminal.agent_status == TerminalAgentStatus::Working)
+                    });
+                    if has_working_agent {
+                        this.schedule_update_entries(false, cx);
+                    } else if shows_agent_status_time {
                         cx.notify();
                     }
                 }) else {
@@ -1818,6 +1875,7 @@ impl Sidebar {
                             .unwrap_or(metadata.created_at),
                         agent_status_message: live_info
                             .and_then(|info| info.agent_status_message.clone()),
+                        agent_stalled: live_info.is_some_and(|info| info.agent_stalled),
                         metadata,
                         highlight_positions: Vec::new(),
                     }
@@ -2165,8 +2223,8 @@ impl Sidebar {
                 };
                 if let Some(reason) = reason {
                     attention.push(AttentionItem {
-                        entry: ListEntry::Terminal(terminal.clone()),
-                        project_label: label.clone().into(),
+                        target: AttentionTarget::Local(ListEntry::Terminal(terminal.clone())),
+                        project_label: label.clone(),
                         reason,
                         since: terminal.agent_status_changed_at,
                     });
@@ -2183,8 +2241,8 @@ impl Sidebar {
                 };
                 if let Some(reason) = reason {
                     attention.push(AttentionItem {
-                        entry: ListEntry::Thread(thread.clone()),
-                        project_label: label.clone().into(),
+                        target: AttentionTarget::Local(ListEntry::Thread(thread.clone())),
+                        project_label: label.clone(),
                         reason,
                         since: Self::thread_display_time(&thread.metadata),
                     });
@@ -2359,6 +2417,7 @@ impl Sidebar {
 
         self.live_thread_statuses = new_live_statuses;
 
+        attention.extend(self.attention_in_other_windows(cx));
         attention.sort_by_key(AttentionItem::sort_key);
 
         self.contents = SidebarContents {
@@ -7149,7 +7208,7 @@ impl Sidebar {
             .worktrees(worktrees)
             .timestamp(timestamp)
             .status(status)
-            .status_message(terminal.agent_status_message.clone())
+            .status_message(terminal.status_message())
             .notified(terminal.has_notification)
             .highlight_positions(highlight_positions)
             .selected(is_active)
@@ -7848,8 +7907,106 @@ impl Sidebar {
             None if forward => 0,
             None => count - 1,
         };
-        let entry = attention[next].entry.clone();
-        self.activate_list_entry(&entry, window, cx);
+        let item = attention[next].clone();
+        self.activate_attention_item(&item, window, cx);
+    }
+
+    fn activate_attention_item(
+        &mut self,
+        item: &AttentionItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &item.target {
+            AttentionTarget::Local(entry) => self.activate_list_entry(entry, window, cx),
+            AttentionTarget::OtherWindow(agent) => {
+                let (other_window, panel, terminal_id) =
+                    (agent.window, agent.panel.clone(), agent.terminal_id);
+                // Activating another window from inside this one's update
+                // would re-enter it, so do it once this update is done.
+                cx.defer(move |cx| {
+                    agent_ui::reveal_terminal_in_window(other_window, &panel, terminal_id, cx);
+                });
+            }
+        }
+    }
+
+    /// Terminal agents of other windows that need attention. Each window's
+    /// sidebar only lists its own projects, but attention is app-wide.
+    fn attention_in_other_windows(&self, cx: &App) -> Vec<AttentionItem> {
+        let Some(own_window) = self.window_handle else {
+            return Vec::new();
+        };
+        agent_ui::terminals_in_all_windows(cx)
+            .into_iter()
+            .filter(|terminal| terminal.window != own_window)
+            .filter_map(|terminal| {
+                let info = &terminal.info;
+                let reason = match info.agent_status {
+                    TerminalAgentStatus::WaitingForInput => AttentionReason::Waiting,
+                    TerminalAgentStatus::Error => AttentionReason::Error,
+                    _ if info.has_notification => AttentionReason::Finished,
+                    _ => return None,
+                };
+                let status = match info.agent_status {
+                    TerminalAgentStatus::WaitingForInput => {
+                        AgentThreadStatus::WaitingForConfirmation
+                    }
+                    TerminalAgentStatus::Error => AgentThreadStatus::Error,
+                    _ => AgentThreadStatus::Completed,
+                };
+                let title = info.custom_title.clone().unwrap_or_else(|| {
+                    let title = info.title.as_ref();
+                    terminal_title_prefix(title)
+                        .map(|prefix| title[prefix.len()..].to_string().into())
+                        .unwrap_or_else(|| info.title.clone())
+                });
+                Some(AttentionItem {
+                    target: AttentionTarget::OtherWindow(OtherWindowAgent {
+                        terminal_id: info.id,
+                        title,
+                        status,
+                        status_message: info.agent_status_message.clone(),
+                        window: terminal.window,
+                        panel: terminal.panel.clone(),
+                    }),
+                    project_label: format!("{} \u{00b7} other window", terminal.project_name)
+                        .into(),
+                    reason,
+                    since: info.agent_status_changed_at,
+                })
+            })
+            .collect()
+    }
+
+    /// After the user was away from the window for a while, summarizes what
+    /// the agents did in the meantime.
+    fn on_window_activation_changed(&mut self, is_active: bool, cx: &mut Context<Self>) {
+        const MIN_AWAY: chrono::Duration = chrono::Duration::minutes(2);
+
+        if !is_active {
+            self.window_deactivated_at = Some(Utc::now());
+            return;
+        }
+        let Some(deactivated_at) = self.window_deactivated_at.take() else {
+            return;
+        };
+        if Utc::now() - deactivated_at < MIN_AWAY {
+            return;
+        }
+        let Some(summary) = away_summary(&self.contents.attention, deactivated_at) else {
+            return;
+        };
+        let Some(workspace) = self.active_workspace(cx) else {
+            return;
+        };
+        struct AwaySummaryToast;
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(
+                Toast::new(NotificationId::unique::<AwaySummaryToast>(), summary).autohide(),
+                cx,
+            );
+        });
     }
 
     fn render_attention_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -7937,8 +8094,15 @@ impl Sidebar {
             .active_entry
             .as_ref()
             .is_some_and(|active| item.is_same_agent(active));
-        let (title, icon, icon_char, status, status_message) = match &item.entry {
-            ListEntry::Terminal(terminal) => {
+        let (title, icon, icon_char, status, status_message) = match &item.target {
+            AttentionTarget::OtherWindow(agent) => (
+                agent.title.clone(),
+                IconName::Terminal,
+                None,
+                agent.status,
+                agent.status_message.clone(),
+            ),
+            AttentionTarget::Local(ListEntry::Terminal(terminal)) => {
                 let display_title = terminal.metadata.display_title();
                 let (icon_char, title) = match split_leading_icon_char(&display_title, &[]) {
                     Some((icon_char, title, _)) => (Some(icon_char), title),
@@ -7949,19 +8113,21 @@ impl Sidebar {
                     IconName::Terminal,
                     icon_char,
                     terminal.thread_status(),
-                    terminal.agent_status_message.clone(),
+                    terminal.status_message(),
                 )
             }
-            ListEntry::Thread(thread) => (
+            AttentionTarget::Local(ListEntry::Thread(thread)) => (
                 thread.metadata.display_title(),
                 thread.icon,
                 None,
                 thread.status,
                 None,
             ),
-            ListEntry::ProjectHeader { .. } => return gpui::Empty.into_any_element(),
+            AttentionTarget::Local(ListEntry::ProjectHeader { .. }) => {
+                return gpui::Empty.into_any_element();
+            }
         };
-        let entry = item.entry.clone();
+        let item = item.clone();
         ThreadItem::new(SharedString::from(format!("attention-{ix}")), title)
             .base_bg(sidebar_bg)
             .icon(icon)
@@ -7974,7 +8140,7 @@ impl Sidebar {
             .selected(is_active)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selection = None;
-                this.activate_list_entry(&entry, window, cx);
+                this.activate_attention_item(&item, window, cx);
             }))
             .into_any_element()
     }
@@ -9182,4 +9348,24 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
     }
 
     writeln!(output).ok();
+}
+
+/// "While you were away: 2 finished, 1 waiting for you" for the agents whose
+/// state changed after `since`, or `None` if nothing happened.
+fn away_summary(attention: &[AttentionItem], since: DateTime<Utc>) -> Option<String> {
+    let changed = || attention.iter().filter(move |item| item.since >= since);
+    let count = |reason| changed().filter(|item| item.reason == reason).count();
+    let parts: Vec<String> = [
+        (count(AttentionReason::Finished), "finished"),
+        (count(AttentionReason::Waiting), "waiting for you"),
+        (count(AttentionReason::Error), "failed"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("While you were away: {}", parts.join(", ")))
 }

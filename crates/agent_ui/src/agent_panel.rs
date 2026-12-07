@@ -42,7 +42,7 @@ use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
-    normalize_terminal_custom_title, terminal_title_without_prefix,
+    normalize_terminal_custom_title, terminal_title_prefix, terminal_title_without_prefix,
 };
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
 use crate::{
@@ -259,6 +259,8 @@ pub struct AgentPanelTerminalInfo {
     pub agent_status: TerminalAgentStatus,
     pub agent_status_changed_at: DateTime<Utc>,
     pub agent_status_message: Option<SharedString>,
+    /// The agent is working but hasn't reported anything for a long time.
+    pub agent_stalled: bool,
 }
 
 /// Whether Zeda's status hooks are present in `~/.claude/settings.json`.
@@ -376,6 +378,96 @@ struct TerminalAgentHookRouter {
 }
 
 impl Global for TerminalAgentHookRouter {}
+
+/// Bumped whenever a terminal agent's status or notification changes, so
+/// that every window (not just the terminal's own) can update its
+/// "Needs Attention" list.
+#[derive(Default)]
+pub struct TerminalAttentionChanged(pub u64);
+
+impl Global for TerminalAttentionChanged {}
+
+fn notify_terminal_attention_changed(cx: &mut App) {
+    let generation = cx
+        .try_global::<TerminalAttentionChanged>()
+        .map_or(0, |changed| changed.0);
+    cx.set_global(TerminalAttentionChanged(generation.wrapping_add(1)));
+}
+
+/// An agent panel terminal in any window of the app.
+#[derive(Clone)]
+pub struct TerminalInAnyWindow {
+    pub info: AgentPanelTerminalInfo,
+    pub window: AnyWindowHandle,
+    pub panel: WeakEntity<AgentPanel>,
+    pub project_name: SharedString,
+}
+
+/// Lists the agent panel terminals of every window, so that one window can
+/// show agents that need attention in another.
+pub fn terminals_in_all_windows(cx: &App) -> Vec<TerminalInAnyWindow> {
+    let Some(router) = cx.try_global::<TerminalAgentHookRouter>() else {
+        return Vec::new();
+    };
+    let mut seen_panels = HashSet::default();
+    let mut terminals = Vec::new();
+    for (panel, window) in router.terminals.values() {
+        let Some(panel_entity) = panel.upgrade() else {
+            continue;
+        };
+        if !seen_panels.insert(panel_entity.entity_id()) {
+            continue;
+        }
+        let panel_ref = panel_entity.read(cx);
+        let project_name: SharedString = panel_ref.project_name(cx).unwrap_or_default().into();
+        terminals.extend(
+            panel_ref
+                .terminals(cx)
+                .into_iter()
+                .map(|info| TerminalInAnyWindow {
+                    info,
+                    window: *window,
+                    panel: panel.clone(),
+                    project_name: project_name.clone(),
+                }),
+        );
+    }
+    terminals
+}
+
+/// Brings the window, workspace and agent panel of a terminal to the front
+/// and focuses the terminal.
+pub fn reveal_terminal_in_window(
+    window: AnyWindowHandle,
+    panel: &WeakEntity<AgentPanel>,
+    terminal_id: TerminalId,
+    cx: &mut App,
+) {
+    let Some(panel) = panel.upgrade() else {
+        return;
+    };
+    let workspace = panel.read(cx).workspace.clone();
+    let Some(handle) = window.downcast::<MultiWorkspace>() else {
+        return;
+    };
+    cx.activate(true);
+    handle
+        .update(cx, |multi_workspace, window, cx| {
+            window.activate_window();
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            multi_workspace.activate(workspace.clone(), None, window, cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.reveal_panel::<AgentPanel>(window, cx);
+                panel.update(cx, |panel, cx| {
+                    panel.activate_terminal(terminal_id, true, window, cx)
+                });
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            });
+        })
+        .log_err();
+}
 
 /// Starts listening for status hooks of CLI agents running in agent panel
 /// terminals. Terminals spawned afterwards can report their agent's status.
@@ -2497,6 +2589,7 @@ impl AgentPanel {
         let status = terminal.agent_state.status;
         cx.emit(AgentPanelEvent::EntryChanged);
         cx.notify();
+        notify_terminal_attention_changed(cx);
         match status {
             TerminalAgentStatus::WaitingForInput
             | TerminalAgentStatus::Done
@@ -2619,6 +2712,7 @@ impl AgentPanel {
                 | TerminalEvent::BreadcrumbsChanged => {
                     this.refresh_terminal_metadata(terminal_id, cx);
                     this.report_terminal_program(terminal_id, source, cx);
+                    this.observe_terminal_agent_title(terminal_id, cx);
                 }
                 TerminalEvent::Bell => this.mark_terminal_notification(terminal_id, window, cx),
                 TerminalEvent::CloseTerminal => {
@@ -2690,6 +2784,7 @@ impl AgentPanel {
         if had_notification {
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
+            notify_terminal_attention_changed(cx);
         }
     }
 
@@ -2768,6 +2863,49 @@ impl AgentPanel {
             side = crate::agent_sidebar_side(cx),
             thread_location = "current_worktree",
         );
+    }
+
+    /// Detects a turn that ended without a `Stop` hook (the user pressed Esc)
+    /// from the agent's terminal title.
+    fn observe_terminal_agent_title(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        const STOP_HOOK_GRACE: Duration = Duration::from_secs(3);
+
+        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        let title = terminal.current_terminal_title(cx);
+        let prefix = terminal_title_prefix(&title);
+        if !terminal.agent_state.observe_title_prefix(prefix) {
+            return;
+        }
+        let observed_at = Utc::now();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STOP_HOOK_GRACE).await;
+            this.update(cx, |this, cx| {
+                let Some(terminal) = this.terminals.get_mut(&terminal_id) else {
+                    return;
+                };
+                // A hook after the title change means the agent is still alive
+                // (or reported its own `Stop`).
+                if terminal.agent_state.last_event_at > observed_at {
+                    return;
+                }
+                let title = terminal.current_terminal_title(cx);
+                if !terminal
+                    .agent_state
+                    .observe_title_prefix(terminal_title_prefix(&title))
+                {
+                    return;
+                }
+                if terminal.agent_state.mark_interrupted(Utc::now()) {
+                    cx.emit(AgentPanelEvent::EntryChanged);
+                    cx.notify();
+                    notify_terminal_attention_changed(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn refresh_terminal_metadata(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
@@ -3054,6 +3192,7 @@ impl AgentPanel {
         if newly_notified {
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
+            notify_terminal_attention_changed(cx);
             #[cfg(feature = "audio")]
             self.play_terminal_notification_sound(
                 self.terminal_status_visible(terminal_id, window, cx),
@@ -3084,6 +3223,13 @@ impl AgentPanel {
             window.request_attention();
             self.post_terminal_system_notification(terminal_id, &title, window, cx);
         }
+    }
+
+    fn project_name(&self, cx: &App) -> Option<String> {
+        let workspace = self.workspace.upgrade()?;
+        let project = workspace.read(cx).project().read(cx);
+        let worktree = project.visible_worktrees(cx).next()?;
+        Some(worktree.read(cx).root_name_str().to_string())
     }
 
     fn post_terminal_system_notification(
@@ -3734,6 +3880,7 @@ impl AgentPanel {
                 agent_status: terminal.agent_state.status,
                 agent_status_changed_at: terminal.agent_state.changed_at,
                 agent_status_message: terminal.agent_state.message.clone().map(SharedString::from),
+                agent_stalled: terminal.agent_state.is_stalled(Utc::now()),
             })
             .collect()
     }
