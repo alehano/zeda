@@ -2765,6 +2765,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let host = key.host();
+        let drag_label = label.clone();
 
         let has_filter = self.has_filter_query(cx);
 
@@ -2922,6 +2923,15 @@ impl Sidebar {
                         h_flex()
                             .gap_px()
                             .pr_1p5()
+                            .when(!has_filter, |this| {
+                                this.child(Self::render_pin_button(
+                                    ix,
+                                    id_prefix,
+                                    key,
+                                    &group_name,
+                                    cx,
+                                ))
+                            })
                             .child(self.render_new_thread_button(
                                 ix,
                                 id_prefix,
@@ -2963,6 +2973,30 @@ impl Sidebar {
                     }
                 }),
             )
+            .when(!has_filter, |this| {
+                let drop_key = key.clone();
+                let drop_indicator = cx.theme().colors().border_focused;
+                this.on_drag(
+                    DraggedProjectGroup {
+                        key: key.clone(),
+                        label: drag_label.clone(),
+                    },
+                    |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+                )
+                .drag_over::<DraggedProjectGroup>(move |style, _, _, _| {
+                    style.border_t_2().border_color(drop_indicator)
+                })
+                .on_drop(cx.listener(
+                    move |this, dragged: &DraggedProjectGroup, _window, cx| {
+                        let Some(multi_workspace) = this.multi_workspace.upgrade() else {
+                            return;
+                        };
+                        multi_workspace.update(cx, |multi_workspace, cx| {
+                            multi_workspace.move_project_group_to(&dragged.key, &drop_key, cx);
+                        });
+                    },
+                ))
+            })
             .block_mouse_except_scroll();
 
         if !is_collapsed && !has_threads {
@@ -2988,6 +3022,40 @@ impl Sidebar {
         } else {
             header.into_any_element()
         }
+    }
+
+    fn render_pin_button(
+        ix: usize,
+        id_prefix: &str,
+        key: &ProjectGroupKey,
+        group_name: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pinned = ProjectGroupPrefs::get(key, cx).pinned;
+        let key = key.clone();
+        let colors = cx.theme().colors();
+        IconButton::new(
+            SharedString::from(format!("{id_prefix}project-header-pin-{ix}")),
+            if pinned {
+                IconName::Unpin
+            } else {
+                IconName::Pin
+            },
+        )
+        .icon_size(IconSize::Small)
+        .icon_color(Color::Muted)
+        .hover_background(colors.element_background)
+        .active_background(colors.element_active)
+        .visible_on_hover(group_name)
+        .tooltip(Tooltip::text(if pinned {
+            "Unpin Project"
+        } else {
+            "Pin Project to Top"
+        }))
+        .on_click(move |_, _window, cx| {
+            ProjectGroupPrefs::set_pinned(&key, !pinned, cx);
+        })
+        .into_any_element()
     }
 
     fn render_new_thread_button(
@@ -3693,32 +3761,31 @@ impl Sidebar {
                         let prefs = ProjectGroupPrefs::get(&project_group_key, menu_cx);
                         let pin_key = project_group_key.clone();
                         let pin_weak_menu = weak_menu.clone();
-                        let menu = menu.separator().entry(
-                            if prefs.pinned {
+                        let menu = menu.separator().item(
+                            ContextMenuEntry::new(if prefs.pinned {
                                 "Unpin Project"
                             } else {
                                 "Pin Project to Top"
-                            },
-                            None,
-                            move |window, cx| {
+                            })
+                            .icon(if prefs.pinned {
+                                IconName::Unpin
+                            } else {
+                                IconName::Pin
+                            })
+                            .icon_color(Color::Muted)
+                            .handler(move |window, cx| {
                                 ProjectGroupPrefs::set_pinned(&pin_key, !prefs.pinned, cx);
                                 defer_menu_dismissal(&pin_weak_menu, window, cx);
-                            },
+                            }),
                         );
-                        let menu = ProjectColor::ALL.into_iter().fold(menu, |menu, color| {
-                            let color_key = project_group_key.clone();
-                            let color_weak_menu = weak_menu.clone();
-                            menu.item(
-                                ContextMenuEntry::new(format!("Color: {}", color.label()))
-                                    .icon(IconName::Circle)
-                                    .icon_color(Color::Custom(color.hsla()))
-                                    .toggleable(IconPosition::End, prefs.color == Some(color))
-                                    .handler(move |window, cx| {
-                                        let new_color =
-                                            (prefs.color != Some(color)).then_some(color);
-                                        ProjectGroupPrefs::set_color(&color_key, new_color, cx);
-                                        defer_menu_dismissal(&color_weak_menu, window, cx);
-                                    }),
+                        let swatch_key = project_group_key.clone();
+                        let swatch_weak_menu = weak_menu.clone();
+                        let menu = menu.custom_row(move |_window, cx| {
+                            render_project_color_swatches(
+                                &swatch_key,
+                                prefs.color,
+                                swatch_weak_menu.clone(),
+                                cx,
                             )
                         });
 
@@ -9368,4 +9435,91 @@ fn away_summary(attention: &[AttentionItem], since: DateTime<Utc>) -> Option<Str
         return None;
     }
     Some(format!("While you were away: {}", parts.join(", ")))
+}
+
+/// A row of color swatches for the project header menu. Clicking a swatch
+/// tags the project with that color; the crossed-out swatch removes the tag.
+fn render_project_color_swatches(
+    key: &ProjectGroupKey,
+    current: Option<ProjectColor>,
+    menu: WeakEntity<ContextMenu>,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.theme().colors();
+    let border = colors.border;
+    let selected_ring = colors.text;
+    let swatch = |id: SharedString, tooltip: &'static str, color: Option<ProjectColor>| {
+        let key = key.clone();
+        let menu = menu.clone();
+        let is_selected = current == color;
+        div()
+            .id(id)
+            .size(px(16.))
+            .rounded_full()
+            .cursor_pointer()
+            .border_2()
+            .border_color(if is_selected { selected_ring } else { border })
+            .map(|this| match color {
+                Some(color) => this.bg(color.hsla()),
+                None => this.flex().items_center().justify_center().child(
+                    Icon::new(IconName::Close)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                ),
+            })
+            .hover(|style| style.border_color(selected_ring))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(move |_, window, cx| {
+                ProjectGroupPrefs::set_color(&key, color, cx);
+                defer_menu_dismissal(&menu, window, cx);
+            })
+    };
+    h_flex()
+        .w_full()
+        .px_1()
+        .py_0p5()
+        .gap_1p5()
+        .child(
+            Label::new("Color")
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+        )
+        .child(div().flex_1())
+        .children(ProjectColor::ALL.into_iter().map(|color| {
+            swatch(
+                SharedString::from(format!("project-color-{}", color.label())),
+                color.label(),
+                Some(color),
+            )
+        }))
+        .child(swatch("project-color-none".into(), "No Color", None))
+        .into_any_element()
+}
+
+/// A project header being dragged to a new position in the sidebar.
+#[derive(Clone)]
+struct DraggedProjectGroup {
+    key: ProjectGroupKey,
+    label: SharedString,
+}
+
+impl Render for DraggedProjectGroup {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        h_flex()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(colors.border_focused)
+            .bg(colors.elevated_surface_background)
+            .shadow_md()
+            .child(
+                Icon::new(IconName::Folder)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(Label::new(self.label.clone()).size(LabelSize::Small))
+    }
 }

@@ -4977,6 +4977,61 @@ async fn test_pinned_projects_come_first_and_keep_colors(cx: &mut TestAppContext
     );
 }
 
+#[gpui::test]
+async fn test_dropping_a_project_header_moves_the_project(cx: &mut TestAppContext) {
+    let (fs, project_a) =
+        init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    add_test_project("/project-c", &fs, &multi_workspace, cx).await;
+    cx.run_until_parked();
+
+    let headers = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::ProjectHeader { key, label, .. } => {
+                        Some((key.clone(), label.to_string()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = headers(cx);
+    assert_eq!(before.len(), 3);
+
+    // Drop the last project onto the first one: it takes the first place
+    // and the others shift down.
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        assert!(multi_workspace.move_project_group_to(&before[2].0, &before[0].0, cx));
+    });
+    cx.run_until_parked();
+    let labels = |headers: Vec<(ProjectGroupKey, String)>| {
+        headers
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        labels(headers(cx)),
+        vec![
+            before[2].1.clone(),
+            before[0].1.clone(),
+            before[1].1.clone()
+        ]
+    );
+
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        assert!(!multi_workspace.move_project_group_to(&before[1].0, &before[1].0, cx));
+    });
+}
+
 #[test]
 fn test_away_summary_counts_only_changes_while_away() {
     let left_at = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 12, 0, 0).unwrap();

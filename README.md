@@ -61,7 +61,7 @@ Above all projects, the sidebar lists every agent that needs you, in every windo
 
 **Pinned and colored projects**
 
-Right-click a project header to pin it to the top or give it one of eight colors. Pinned projects come first; everything else keeps your manual order, so rows never jump around when an agent changes state. The color marks the header and every row of the project. Pins and colors follow the project into every window.
+Hover a project header and click the pin button (next to "+") to pin it to the top; right-click the header to pick one of eight colors from a row of swatches. Drag a project header onto another to reorder projects. Pinned projects come first; everything else keeps your manual order, so rows never jump around when an agent changes state. The color marks the header and every row of the project. Pins and colors follow the project into every window.
 
 ### Not done (yet)
 
