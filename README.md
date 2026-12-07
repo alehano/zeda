@@ -43,7 +43,7 @@ Remote (SSH) projects don't get the hook environment yet: hooks running on the r
 
 **Runs next to stock Zed**
 
-Zeda is a separate app (`Zeda.app`, bundle id `dev.zeda.Zeda`) with its own config (`~/.config/zeda`) and data (`~/Library/Application Support/Zeda`) directories, so it never touches your Zed settings, threads or extensions. On the first launch it copies your Zed settings, keymap, tasks, snippets, themes and prompts once; after that the two are independent. It is built from the dev channel, so it never auto-updates to an official Zed release.
+Zeda is a separate app (`Zeda.app`, bundle id `dev.zeda.Zeda`) with its own config (`~/.config/zeda`) and data (`~/Library/Application Support/Zeda`) directories, so it never touches your Zed settings, threads or extensions. On the first launch it copies your Zed settings, keymap, tasks, snippets, themes and prompts once; after that the two are independent. It is built from the dev channel, so it never auto-updates to an official Zed release ("Check for Updates" explains this instead). To update Zeda, pull the latest `main` and run `script/bundle-mac -i` again. A dev-channel build cannot download the remote server for SSH projects; status for remote agents is not supported yet anyway.
 
 Build and install on macOS:
 

@@ -325,6 +325,18 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
         .map(|channel| channel.poll_for_updates())
         .unwrap_or(false)
     {
+        // Zeda builds use the dev channel on purpose: updating from zed.dev
+        // would replace the fork with stock Zed.
+        drop(window.prompt(
+            gpui::PromptLevel::Info,
+            "Zeda doesn't update itself",
+            Some(
+                "Updates from zed.dev would replace Zeda with stock Zed. \
+                 To update, pull the latest Zeda and run script/bundle-mac -i.",
+            ),
+            &["OK"],
+            cx,
+        ));
         return;
     }
 
