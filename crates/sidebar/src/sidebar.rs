@@ -17,10 +17,11 @@ use agent_ui::threads_archive_view::{
     fuzzy_match_positions,
 };
 use agent_ui::{
-    AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
-    ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
-    NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
-    ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
+    AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo,
+    AgentThreadSource, ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE,
+    NewTerminalThread, NewThread, RenameSelectedThread, TerminalAgentStatus, TerminalId, ThreadId,
+    ThreadImportModal, ThreadTitleRegenerationResult, channels_with_threads,
+    import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
@@ -365,7 +366,22 @@ struct TerminalEntry {
     workspace: ThreadEntryWorkspace,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     has_notification: bool,
+    agent_status: TerminalAgentStatus,
+    agent_status_changed_at: DateTime<Utc>,
+    agent_status_message: Option<SharedString>,
     highlight_positions: Vec<usize>,
+}
+
+impl TerminalEntry {
+    /// How the agent running in this terminal is shown in the sidebar.
+    fn thread_status(&self) -> AgentThreadStatus {
+        match self.agent_status {
+            TerminalAgentStatus::Working => AgentThreadStatus::Running,
+            TerminalAgentStatus::WaitingForInput => AgentThreadStatus::WaitingForConfirmation,
+            TerminalAgentStatus::Error => AgentThreadStatus::Error,
+            TerminalAgentStatus::Idle | TerminalAgentStatus::Done => AgentThreadStatus::Completed,
+        }
+    }
 }
 
 impl ThreadEntry {
@@ -970,6 +986,9 @@ pub struct Sidebar {
     _subscriptions: Vec<gpui::Subscription>,
     _draft_editor_observations: Vec<gpui::Subscription>,
     update_task: Option<Task<()>>,
+    /// Re-renders rows that show how long an agent has been working or
+    /// waiting, so the elapsed time stays current.
+    _agent_status_clock: Task<()>,
     /// For the thread import banners, if there is just one we show "Import
     /// Threads" but if we are showing both the external agents and other
     /// channels import banners then we change the text to disambiguate the
@@ -1146,9 +1165,34 @@ impl Sidebar {
             _subscriptions: Vec::new(),
             _draft_editor_observations: Vec::new(),
             update_task: None,
+            _agent_status_clock: Self::spawn_agent_status_clock(cx),
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
         }
+    }
+
+    fn spawn_agent_status_clock(cx: &mut Context<Self>) -> Task<()> {
+        const TICK: std::time::Duration = std::time::Duration::from_secs(30);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let Ok(()) = this.update(cx, |this, cx| {
+                    let shows_agent_status_time =
+                        this.contents.entries.iter().any(|entry| match entry {
+                            ListEntry::Terminal(terminal) => {
+                                terminal.agent_status != TerminalAgentStatus::Idle
+                                    || terminal.has_notification
+                            }
+                            ListEntry::ProjectHeader { .. } | ListEntry::Thread(_) => false,
+                        });
+                    if shows_agent_status_time {
+                        cx.notify();
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
     }
 
     fn serialize(&mut self, cx: &mut Context<Self>) {
@@ -1642,15 +1686,15 @@ impl Sidebar {
         };
 
         let groups = mw.project_groups(cx);
-        let mut live_notified_terminal_ids: HashSet<TerminalId> = HashSet::new();
+        let mut live_terminal_infos: HashMap<TerminalId, AgentPanelTerminalInfo> = HashMap::new();
         for workspace in &workspaces {
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
-                live_notified_terminal_ids.extend(
+                live_terminal_infos.extend(
                     agent_panel
                         .read(cx)
                         .terminals(cx)
                         .into_iter()
-                        .filter_map(|terminal| terminal.has_notification.then_some(terminal.id)),
+                        .map(|terminal| (terminal.id, terminal)),
                 );
             }
         }
@@ -1713,13 +1757,18 @@ impl Sidebar {
                 |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
                     let worktrees =
                         worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
-                    let has_notification =
-                        live_notified_terminal_ids.contains(&metadata.terminal_id);
+                    let live_info = live_terminal_infos.get(&metadata.terminal_id);
                     TerminalEntry {
-                        metadata,
                         workspace,
                         worktrees,
-                        has_notification,
+                        has_notification: live_info.is_some_and(|info| info.has_notification),
+                        agent_status: live_info.map(|info| info.agent_status).unwrap_or_default(),
+                        agent_status_changed_at: live_info
+                            .map(|info| info.agent_status_changed_at)
+                            .unwrap_or(metadata.created_at),
+                        agent_status_message: live_info
+                            .and_then(|info| info.agent_status_message.clone()),
+                        metadata,
                         highlight_positions: Vec::new(),
                     }
                 };
@@ -1809,6 +1858,15 @@ impl Sidebar {
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
             let mut has_running_threads = false;
             let mut waiting_thread_count: usize = 0;
+            for terminal in &terminals {
+                match terminal.agent_status {
+                    TerminalAgentStatus::Working => has_running_threads = true,
+                    TerminalAgentStatus::WaitingForInput => waiting_thread_count += 1,
+                    TerminalAgentStatus::Idle
+                    | TerminalAgentStatus::Done
+                    | TerminalAgentStatus::Error => {}
+                }
+            }
             let group_host = group_key.host();
 
             if should_load_threads {
@@ -6893,7 +6951,16 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = ElementId::from(format!("terminal-{}", terminal.metadata.terminal_id));
-        let timestamp = format_history_entry_timestamp(terminal.metadata.created_at);
+        let status = terminal.thread_status();
+        // While an agent is busy or waiting on the user, show how long it has
+        // been in that state instead of the terminal's age.
+        let shows_agent_status_time =
+            terminal.agent_status != TerminalAgentStatus::Idle || terminal.has_notification;
+        let timestamp = format_history_entry_timestamp(if shows_agent_status_time {
+            terminal.agent_status_changed_at
+        } else {
+            terminal.metadata.created_at
+        });
         let is_hovered = self.hovered_thread_index == Some(ix);
         let color = cx.theme().colors();
         let sidebar_bg = color.panel_background;
@@ -6923,6 +6990,8 @@ impl Sidebar {
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
             .worktrees(worktrees)
             .timestamp(timestamp)
+            .status(status)
+            .status_message(terminal.agent_status_message.clone())
             .notified(terminal.has_notification)
             .highlight_positions(highlight_positions)
             .selected(is_active)

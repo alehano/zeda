@@ -1,0 +1,531 @@
+//! Tracks the status of CLI coding agents (e.g. Claude Code) running inside
+//! agent panel terminals.
+//!
+//! Zed does not guess the agent state from terminal output. Instead, every
+//! agent panel terminal gets two environment variables:
+//!
+//! - [`TERMINAL_ID_ENV_VAR`]: the id of the terminal in the agent panel.
+//! - [`AGENT_CLI_ENV_VAR`]: the path of Zed's CLI binary.
+//!
+//! - [`SOCKET_ENV_VAR`]: the socket this Zed instance listens on for hooks.
+//!
+//! The agent's lifecycle hooks run `"$ZED_AGENT_CLI" --agent-hook`, which
+//! forwards the hook's JSON payload to Zed over that socket.
+//! [`TerminalAgentState::apply_hook_payload`] turns that payload into a
+//! status transition.
+
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+use util::ResultExt as _;
+
+pub const TERMINAL_ID_ENV_VAR: &str = "ZED_AGENT_TERMINAL_ID";
+pub const AGENT_CLI_ENV_VAR: &str = "ZED_AGENT_CLI";
+pub const SOCKET_ENV_VAR: &str = "ZED_AGENT_SOCKET";
+
+/// The largest hook message Zed reads. Tool payloads can be big, but Zed only
+/// needs a few small fields from them.
+const MAX_HOOK_MESSAGE_LEN: u64 = 4 * 1024 * 1024;
+
+/// The socket the agent hooks of this Zed instance write to. It lives in the
+/// data directory, so instances with different data directories (e.g. a fork
+/// started with `--user-data-dir`) never receive each other's events.
+pub fn hook_socket_path() -> std::path::PathBuf {
+    paths::data_dir().join(format!(
+        "agent-hooks-{}.sock",
+        *release_channel::RELEASE_CHANNEL_NAME
+    ))
+}
+
+/// A hook event received on the socket: the terminal id and the raw payload.
+pub struct HookMessage {
+    pub terminal_id: String,
+    pub payload: String,
+}
+
+fn parse_hook_message(message: &[u8]) -> Option<HookMessage> {
+    let message = std::str::from_utf8(message).ok()?;
+    let (terminal_id, payload) = message.split_once('\n')?;
+    Some(HookMessage {
+        terminal_id: terminal_id.trim().to_string(),
+        payload: payload.to_string(),
+    })
+}
+
+/// Listens for agent hook messages and delivers them on the returned channel.
+/// Returns `None` if the socket can't be created; agent status is then simply
+/// not reported.
+#[cfg(unix)]
+pub fn listen_for_hook_messages(
+    socket_path: &std::path::Path,
+) -> Option<futures::channel::mpsc::UnboundedReceiver<HookMessage>> {
+    use std::{io::Read as _, os::unix::net::UnixListener};
+
+    // A socket file left behind by a crashed instance blocks `bind`.
+    if std::os::unix::net::UnixStream::connect(socket_path).is_err() {
+        std::fs::remove_file(socket_path).ok();
+    }
+    let listener = match UnixListener::bind(socket_path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            log::warn!(
+                "failed to listen for agent hooks on {}: {error}",
+                socket_path.display()
+            );
+            return None;
+        }
+    };
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    std::thread::Builder::new()
+        .name("AgentHookListener".to_string())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .ok();
+                let mut message = Vec::new();
+                if stream
+                    .take(MAX_HOOK_MESSAGE_LEN)
+                    .read_to_end(&mut message)
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Some(message) = parse_hook_message(&message)
+                    && tx.unbounded_send(message).is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .log_err()?;
+    Some(rx)
+}
+
+/// The status of the agent running in a terminal, as reported by its hooks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TerminalAgentStatus {
+    /// No agent turn is in progress (or no agent has reported anything).
+    #[default]
+    Idle,
+    /// The agent is working on a turn.
+    Working,
+    /// The agent is blocked on the user: a permission prompt or a question.
+    WaitingForInput,
+    /// The agent finished its turn.
+    Done,
+    /// The agent's turn ended with an error.
+    Error,
+}
+
+impl TerminalAgentStatus {
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Self::WaitingForInput | Self::Done | Self::Error)
+    }
+}
+
+/// The subset of a Claude Code hook payload that Zed cares about.
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentHookPayload {
+    #[serde(default)]
+    pub hook_event_name: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Present when the hook fires inside a subagent.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub notification_type: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+impl AgentHookPayload {
+    pub fn parse(payload: &str) -> anyhow::Result<Self> {
+        Ok(serde_json::from_str(payload)?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalAgentState {
+    pub status: TerminalAgentStatus,
+    pub changed_at: DateTime<Utc>,
+    /// A short, human readable reason for the current status, e.g. the
+    /// permission prompt text.
+    pub message: Option<String>,
+    /// The top-level agent session that owns this terminal. Hooks from other
+    /// sessions (e.g. a nested `claude -p` started by a tool call) are ignored
+    /// while this session is busy.
+    pub session_id: Option<String>,
+}
+
+impl Default for TerminalAgentState {
+    fn default() -> Self {
+        Self {
+            status: TerminalAgentStatus::Idle,
+            changed_at: Utc::now(),
+            message: None,
+            session_id: None,
+        }
+    }
+}
+
+impl TerminalAgentState {
+    /// Applies a hook payload. Returns `true` if the status (or its message)
+    /// changed.
+    pub fn apply_hook_payload(&mut self, payload: &AgentHookPayload, now: DateTime<Utc>) -> bool {
+        // Subagents report through the same hooks; their lifecycle must not
+        // override the status of the main agent.
+        if payload.agent_id.is_some() {
+            return false;
+        }
+
+        let is_busy = matches!(
+            self.status,
+            TerminalAgentStatus::Working | TerminalAgentStatus::WaitingForInput
+        );
+        let from_other_session = match (&self.session_id, &payload.session_id) {
+            (Some(current), Some(incoming)) => current != incoming,
+            _ => false,
+        };
+        if from_other_session {
+            if is_busy {
+                // A nested agent inherited this terminal's environment.
+                return false;
+            }
+            self.session_id = payload.session_id.clone();
+        } else if self.session_id.is_none() {
+            self.session_id = payload.session_id.clone();
+        }
+
+        let (status, message) = match payload.hook_event_name.as_str() {
+            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+            | "PermissionDenied" => (TerminalAgentStatus::Working, None),
+            "PermissionRequest" => (
+                TerminalAgentStatus::WaitingForInput,
+                Some(match &payload.tool_name {
+                    Some(tool_name) => format!("Permission requested: {tool_name}"),
+                    None => "Permission requested".to_string(),
+                }),
+            ),
+            "Notification" => match payload.notification_type.as_deref() {
+                Some("permission_prompt")
+                | Some("elicitation_dialog")
+                | Some("elicitation_url_dialog")
+                | Some("agent_needs_input") => {
+                    // `PermissionRequest` usually fires first; keep its more
+                    // specific message.
+                    if self.status == TerminalAgentStatus::WaitingForInput {
+                        return false;
+                    }
+                    (
+                        TerminalAgentStatus::WaitingForInput,
+                        payload.message.clone(),
+                    )
+                }
+                _ => return false,
+            },
+            "Stop" => (TerminalAgentStatus::Done, None),
+            "StopFailure" => (
+                TerminalAgentStatus::Error,
+                payload.error.as_ref().map(|error| match error {
+                    Value::String(error) => error.clone(),
+                    other => other.to_string(),
+                }),
+            ),
+            "SessionStart" | "SessionEnd" => (TerminalAgentStatus::Idle, None),
+            _ => return false,
+        };
+
+        if self.status == status && self.message == message {
+            return false;
+        }
+        if self.status != status {
+            self.changed_at = now;
+        }
+        self.status = status;
+        self.message = message;
+        true
+    }
+}
+
+/// Claude Code hook events that Zed listens to.
+pub const CLAUDE_CODE_HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionRequest",
+    "PermissionDenied",
+    "Notification",
+    "Stop",
+    "StopFailure",
+    "SessionEnd",
+];
+
+/// The hook command. It does nothing outside of Zed's agent panel terminals,
+/// never prints anything (so it can't make a hook decision) and never fails.
+pub fn claude_code_hook_command() -> String {
+    format!(
+        r#"[ -n "${SOCKET_ENV_VAR}" ] && [ -x "${AGENT_CLI_ENV_VAR}" ] && "${AGENT_CLI_ENV_VAR}" --agent-hook >/dev/null 2>&1; exit 0"#
+    )
+}
+
+fn is_zed_hook_command(command: &str) -> bool {
+    command.contains(AGENT_CLI_ENV_VAR) && command.contains("--agent-hook")
+}
+
+/// Adds Zed's status hooks to the contents of a Claude Code `settings.json`.
+///
+/// Returns `None` when every hook is already installed. Existing hooks and
+/// settings are kept as they are.
+pub fn add_claude_code_hooks(settings_json: &str) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
+
+    let mut settings: Value = if settings_json.trim().is_empty() {
+        Value::Object(Default::default())
+    } else {
+        serde_json::from_str(settings_json).context("Claude Code settings are not valid JSON")?
+    };
+    let settings_object = settings
+        .as_object_mut()
+        .context("Claude Code settings must be a JSON object")?;
+    let hooks = settings_object
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Default::default()))
+        .as_object_mut()
+        .context("`hooks` in Claude Code settings must be a JSON object")?;
+
+    let command = claude_code_hook_command();
+    let mut changed = false;
+    for event in CLAUDE_CODE_HOOK_EVENTS {
+        let matchers = hooks
+            .entry(event.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .with_context(|| format!("`hooks.{event}` in Claude Code settings must be an array"))?;
+        let already_installed = matchers.iter().any(|matcher| {
+            matcher
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_some_and(|hooks| {
+                    hooks.iter().any(|hook| {
+                        hook.get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_zed_hook_command)
+                    })
+                })
+        });
+        if already_installed {
+            continue;
+        }
+        matchers.push(serde_json::json!({
+            "hooks": [{ "type": "command", "command": command, "timeout": 10 }]
+        }));
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(None);
+    }
+    let mut output = serde_json::to_string_pretty(&settings)?;
+    output.push('\n');
+    Ok(Some(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_hook_message() {
+        let message = parse_hook_message(b"abc-123\n{\"hook_event_name\":\"Stop\"}").unwrap();
+        assert_eq!(message.terminal_id, "abc-123");
+        assert_eq!(message.payload, r#"{"hook_event_name":"Stop"}"#);
+        assert!(parse_hook_message(b"no newline").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_hook_socket_round_trip() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("hooks.sock");
+        let mut rx = listen_for_hook_messages(&socket_path).unwrap();
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+        stream.write_all(b"term-1\n{}").unwrap();
+        drop(stream);
+        let message = futures::executor::block_on(futures::StreamExt::next(&mut rx)).unwrap();
+        assert_eq!(message.terminal_id, "term-1");
+        assert_eq!(message.payload, "{}");
+    }
+
+    #[test]
+    fn test_add_claude_code_hooks() {
+        let existing = r#"{
+  "model": "opus",
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "say done" }] }
+    ]
+  }
+}"#;
+        let updated = add_claude_code_hooks(existing).unwrap().unwrap();
+        let value: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(value["model"], "opus");
+        let stop = value["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0]["hooks"][0]["command"], "say done");
+        assert!(is_zed_hook_command(
+            stop[1]["hooks"][0]["command"].as_str().unwrap()
+        ));
+        for event in CLAUDE_CODE_HOOK_EVENTS {
+            assert_eq!(value["hooks"][event].as_array().unwrap().len().min(1), 1);
+        }
+
+        // Installing twice is a no-op.
+        assert_eq!(add_claude_code_hooks(&updated).unwrap(), None);
+        // A missing or empty settings file gets created.
+        assert!(add_claude_code_hooks("").unwrap().is_some());
+        // Invalid settings are never overwritten.
+        assert!(add_claude_code_hooks("{ not json").is_err());
+    }
+
+    fn payload(json: &str) -> AgentHookPayload {
+        AgentHookPayload::parse(json).unwrap()
+    }
+
+    fn apply(state: &mut TerminalAgentState, json: &str) -> bool {
+        state.apply_hook_payload(&payload(json), Utc::now())
+    }
+
+    #[test]
+    fn test_main_lifecycle() {
+        let mut state = TerminalAgentState::default();
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"PreToolUse","session_id":"a","tool_name":"Bash"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"Bash"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::WaitingForInput);
+        assert_eq!(state.message.as_deref(), Some("Permission requested: Bash"));
+
+        // The delayed notification must not replace the specific message.
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"Notification","session_id":"a","notification_type":"permission_prompt","message":"Claude needs your permission"}"#
+        ));
+        assert_eq!(state.message.as_deref(), Some("Permission requested: Bash"));
+
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"PostToolUse","session_id":"a","tool_name":"Bash"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+        assert_eq!(state.message, None);
+
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"Stop","session_id":"a"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Done);
+
+        // The idle notification is not a new event worth surfacing.
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"Notification","session_id":"a","notification_type":"idle_prompt"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Done);
+
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"SessionEnd","session_id":"a","reason":"prompt_input_exit"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Idle);
+    }
+
+    #[test]
+    fn test_subagent_events_are_ignored() {
+        let mut state = TerminalAgentState::default();
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#,
+        );
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"Stop","session_id":"a","agent_id":"sub-1"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+    }
+
+    #[test]
+    fn test_nested_session_is_ignored_while_busy() {
+        let mut state = TerminalAgentState::default();
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"parent"}"#,
+        );
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"Stop","session_id":"nested"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+        assert_eq!(state.session_id.as_deref(), Some("parent"));
+
+        // Once the parent is idle, a new session (e.g. after `/clear` or a
+        // fresh `claude`) takes over the terminal.
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"Stop","session_id":"parent"}"#,
+        );
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"next"}"#
+        ));
+        assert_eq!(state.session_id.as_deref(), Some("next"));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+    }
+
+    #[test]
+    fn test_stop_failure_is_error() {
+        let mut state = TerminalAgentState::default();
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#,
+        );
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"StopFailure","session_id":"a","error":"rate_limit"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Error);
+        assert_eq!(state.message.as_deref(), Some("rate_limit"));
+    }
+
+    #[test]
+    fn test_unknown_events_are_ignored() {
+        let mut state = TerminalAgentState::default();
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"PreCompact","session_id":"a"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Idle);
+    }
+}

@@ -23,6 +23,7 @@ mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
 mod system_notifications;
+pub mod terminal_agent_status;
 mod terminal_codegen;
 mod terminal_inline_assistant;
 pub mod terminal_thread_metadata_store;
@@ -74,10 +75,12 @@ use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
     AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
+    handle_terminal_agent_hook, start_terminal_agent_hook_listener,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;
 pub use crate::message_editor::MessageEditorEvent;
+pub use crate::terminal_agent_status::TerminalAgentStatus;
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
@@ -399,6 +402,9 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Adds hooks to ~/.claude/settings.json that let Claude Code report its
+        /// status (working, waiting for you, done) to the threads sidebar.
+        InstallClaudeCodeStatusHooks,
     ]
 );
 

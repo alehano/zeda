@@ -1501,7 +1501,18 @@ fn visible_entries_as_strings(
                     ListEntry::Terminal(terminal) => {
                         let title = terminal.metadata.display_title();
                         let worktree = format_linked_worktree_chips(&terminal.worktrees);
-                        format!("  {title}{worktree}{selected}")
+                        let status_str = match terminal.thread_status() {
+                            AgentThreadStatus::Running => " (running)",
+                            AgentThreadStatus::Error => " (error)",
+                            AgentThreadStatus::WaitingForConfirmation => " (waiting)",
+                            _ => "",
+                        };
+                        let notified = if terminal.has_notification {
+                            " (!)"
+                        } else {
+                            ""
+                        };
+                        format!("  {title}{worktree}{status_str}{notified}{selected}")
                     }
                 }
             })
@@ -4750,6 +4761,85 @@ async fn test_agent_panel_terminal_notifications_update_sidebar(cx: &mut TestApp
                 .contains(&build_terminal_id)
         );
     });
+}
+
+#[gpui::test]
+async fn test_terminal_agent_hooks_update_sidebar_status(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let agent_terminal_id = panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Agent", true, window, cx)
+        })
+        .expect("agent test terminal should be inserted");
+    // Another terminal is in front, so the agent works in the background.
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Shell", true, window, cx)
+        })
+        .expect("shell test terminal should be inserted");
+    cx.run_until_parked();
+
+    let send_hook = |json: &str, cx: &mut VisualTestContext| {
+        cx.cx
+            .update(|cx| {
+                agent_ui::handle_terminal_agent_hook(&agent_terminal_id.to_string(), json, cx)
+            })
+            .expect("hook should be routed to the agent terminal");
+        cx.run_until_parked();
+    };
+    let terminal_row = |sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext| {
+        visible_entries_as_strings(sidebar, cx)
+            .into_iter()
+            .find(|row| row.trim_start().starts_with("Agent"))
+            .expect("agent terminal row should be visible")
+    };
+
+    send_hook(
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"s1"}"#,
+        cx,
+    );
+    assert_eq!(terminal_row(&sidebar, cx).trim(), "Agent (running)");
+
+    send_hook(
+        r#"{"hook_event_name":"PermissionRequest","session_id":"s1","tool_name":"Bash"}"#,
+        cx,
+    );
+    assert_eq!(terminal_row(&sidebar, cx).trim(), "Agent (waiting) (!)");
+    sidebar.read_with(cx, |sidebar, _cx| {
+        let waiting_count = sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader {
+                    waiting_thread_count,
+                    ..
+                } => Some(*waiting_thread_count),
+                _ => None,
+            });
+        assert_eq!(waiting_count, Some(1));
+    });
+
+    // Answering the prompt resumes work and clears the stale notification.
+    send_hook(
+        r#"{"hook_event_name":"PostToolUse","session_id":"s1","tool_name":"Bash"}"#,
+        cx,
+    );
+    assert_eq!(terminal_row(&sidebar, cx).trim(), "Agent (running)");
+
+    send_hook(r#"{"hook_event_name":"Stop","session_id":"s1"}"#, cx);
+    assert_eq!(terminal_row(&sidebar, cx).trim(), "Agent (!)");
+
+    // Looking at the terminal acknowledges the finished turn.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.activate_terminal(agent_terminal_id, true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(terminal_row(&sidebar, cx).trim(), "Agent");
 }
 
 #[gpui::test]

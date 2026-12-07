@@ -1,4 +1,66 @@
-# Zed
+# Zeda
+
+**Zeda is a fork of [Zed](https://github.com/zed-industries/zed) focused on one thing: keeping track of many AI coding agents running in parallel across many projects.**
+
+If you run Claude Code (or another CLI agent) in several terminals across a dozen open projects, it is easy to lose track of which agent is still working, which one finished, and which one is stuck waiting for your permission. Zeda reworks the Threads sidebar so that this is visible at a glance. Everything else is stock Zed.
+
+### What's different from Zed
+
+**Live status for CLI agents in agent panel terminals** (available now)
+
+Stock Zed only knows that a terminal exists. Zeda knows what the agent inside it is doing:
+
+| Sidebar | Meaning |
+|---|---|
+| Spinner | The agent is working on a turn |
+| Yellow warning | The agent is waiting for you (permission prompt or question). Hover to see what it asks for |
+| Red cross | The turn failed (rate limit, API error, ...) |
+| Accent dot | The agent finished while you were looking elsewhere |
+
+- Rows show how long the agent has been in its current state (e.g. waiting for 4m), not the terminal's age.
+- Collapsed projects show a spinner and a count of agents waiting for you, so a busy project is visible even when folded.
+- You get a system notification and a sound when an agent starts waiting for you or finishes in the background. The notification is dismissed automatically once the agent resumes.
+- Opening the terminal acknowledges a finished turn.
+
+Status is reported by the agent itself through lifecycle hooks, not guessed from terminal output, so it is exact. Subagents and nested agents (e.g. `claude -p` run from a tool call) don't overwrite the status of the main agent.
+
+**Setup (Claude Code):** run `agent: install claude code status hooks` from the command palette once. It adds a hook to `~/.claude/settings.json` that forwards Claude Code's lifecycle events to Zeda. The hook does nothing outside of Zeda's agent panel terminals, never prints anything and never fails, so it is safe to keep when you also use other editors. Restart running Claude Code sessions afterwards. Open agents with "New Terminal" in the agent panel.
+
+<details>
+<summary>How it works</summary>
+
+Every agent panel terminal gets `ZED_AGENT_TERMINAL_ID`, `ZED_AGENT_SOCKET` and `ZED_AGENT_CLI` in its environment. Claude Code hooks run `"$ZED_AGENT_CLI" --agent-hook`, which writes the hook payload to the instance's socket (inside the data directory, so separate instances never mix). `crates/agent_ui/src/terminal_agent_status.rs` maps events to states:
+
+- `UserPromptSubmit`, `PreToolUse`, `PostToolUse` → working
+- `PermissionRequest`, `Notification` (`permission_prompt`, `elicitation_dialog`, `agent_needs_input`) → waiting for you
+- `Stop` → done
+- `StopFailure` → error
+- `SessionStart`, `SessionEnd` → idle
+
+Remote (SSH) projects don't get the hook environment yet: hooks running on the remote host can't reach the local socket.
+
+</details>
+
+### Roadmap
+
+1. ~~Live agent status in the sidebar~~ (done)
+2. A "Needs attention" section above all projects (waiting first, then errors, then unseen finishes), keyboard shortcuts to jump to the next agent that needs you, and an install button in the UI.
+3. Pinned projects on top and per-project colors.
+4. One attention list across all windows, OSC 9/777 notifications as a fallback for agents without hooks, stuck-agent detection, a "while you were away" digest.
+
+### Staying in sync with Zed
+
+Fork changes are kept small and mostly in new files, so upstream Zed can be merged regularly:
+
+```sh
+git remote add upstream https://github.com/zed-industries/zed.git  # once
+git fetch upstream
+git merge upstream/main
+```
+
+---
+
+## Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)

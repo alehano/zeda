@@ -49,6 +49,7 @@ pub struct ThreadItem {
     timestamp: SharedString,
     notified: bool,
     status: AgentThreadStatus,
+    status_message: Option<SharedString>,
     selected: bool,
     focused: bool,
     hovered: bool,
@@ -82,6 +83,7 @@ impl ThreadItem {
             highlight_positions: Vec::new(),
             timestamp: "".into(),
             notified: false,
+            status_message: None,
             status: AgentThreadStatus::default(),
             selected: false,
             focused: false,
@@ -135,6 +137,13 @@ impl ThreadItem {
 
     pub fn notified(mut self, notified: bool) -> Self {
         self.notified = notified;
+        self
+    }
+
+    /// Replaces the generic error / waiting tooltip text, e.g. with the
+    /// permission the agent is asking for.
+    pub fn status_message(mut self, message: Option<SharedString>) -> Self {
+        self.status_message = message;
         self
     }
 
@@ -609,6 +618,7 @@ impl RenderOnce for ThreadItem {
             })
             .when(show_tooltip, |this| {
                 let status = self.status;
+                let status_message = self.status_message.clone();
                 this.tooltip(Tooltip::element(move |_, _| match status {
                     AgentThreadStatus::Error => h_flex()
                         .gap_1()
@@ -617,7 +627,11 @@ impl RenderOnce for ThreadItem {
                                 .size(IconSize::Small)
                                 .color(Color::Error),
                         )
-                        .child(Label::new("Thread has an Error"))
+                        .child(Label::new(
+                            status_message
+                                .clone()
+                                .unwrap_or_else(|| "Thread has an Error".into()),
+                        ))
                         .into_any_element(),
                     AgentThreadStatus::WaitingForConfirmation => h_flex()
                         .gap_1()
@@ -626,7 +640,11 @@ impl RenderOnce for ThreadItem {
                                 .size(IconSize::Small)
                                 .color(Color::Warning),
                         )
-                        .child(Label::new("Waiting for Confirmation"))
+                        .child(Label::new(
+                            status_message
+                                .clone()
+                                .unwrap_or_else(|| "Waiting for Confirmation".into()),
+                        ))
                         .into_any_element(),
                     _ => gpui::Empty.into_any_element(),
                 }))

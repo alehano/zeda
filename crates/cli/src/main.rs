@@ -132,6 +132,11 @@ struct Args {
     /// (windows, displays, frame scheduling, cursor), for debugging.
     #[arg(long)]
     debug_state: bool,
+    /// Forward a CLI agent's lifecycle hook payload (read from stdin) to the
+    /// running Zed, so it can show the agent's status in the threads sidebar.
+    /// Does nothing outside of Zed's agent panel terminals.
+    #[arg(long, hide = true)]
+    agent_hook: bool,
     /// Open the project in a dev container.
     ///
     /// Automatically triggers "Reopen in Dev Container" if a `.devcontainer/`
@@ -441,6 +446,46 @@ fn main() {
     }
 }
 
+/// Sends an agent hook payload to the Zed instance that owns this terminal.
+///
+/// This runs on every hook event of a CLI agent, so it must be quick, must
+/// never launch Zed, and must never fail the hook: all errors are swallowed.
+///
+/// The wire format is the terminal id, a newline, then the raw hook payload.
+#[cfg(unix)]
+fn run_agent_hook() -> Result<()> {
+    use std::{
+        io::{Read as _, Write as _},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+
+    // Keep these in sync with `agent_ui::terminal_agent_status`.
+    const TERMINAL_ID_ENV_VAR: &str = "ZED_AGENT_TERMINAL_ID";
+    const SOCKET_ENV_VAR: &str = "ZED_AGENT_SOCKET";
+
+    let (Ok(terminal_id), Ok(socket_path)) =
+        (env::var(TERMINAL_ID_ENV_VAR), env::var(SOCKET_ENV_VAR))
+    else {
+        return Ok(());
+    };
+    let mut payload = Vec::new();
+    if io::stdin().read_to_end(&mut payload).is_err() {
+        return Ok(());
+    }
+    let Ok(mut stream) = UnixStream::connect(&socket_path) else {
+        // Zed isn't running (anymore); there is nobody to tell.
+        return Ok(());
+    };
+    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+    let mut message = Vec::with_capacity(terminal_id.len() + 1 + payload.len());
+    message.extend_from_slice(terminal_id.as_bytes());
+    message.push(b'\n');
+    message.extend_from_slice(&payload);
+    stream.write_all(&message).ok();
+    Ok(())
+}
+
 fn run() -> Result<()> {
     #[cfg(unix)]
     util::prevent_root_execution();
@@ -471,6 +516,13 @@ fn run() -> Result<()> {
     }
 
     let args = Args::parse();
+
+    if args.agent_hook {
+        #[cfg(unix)]
+        return run_agent_hook();
+        #[cfg(not(unix))]
+        return Ok(());
+    }
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     if let Some(socket) = &args.askpass {

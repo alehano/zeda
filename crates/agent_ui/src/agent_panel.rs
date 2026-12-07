@@ -50,10 +50,11 @@ use crate::{
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, InstallClaudeCodeStatusHooks,
+    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
+    OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
+    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
+    ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -73,11 +74,11 @@ use extension_host::ExtensionStore;
 use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use gpui::{
-    Action, Anchor, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem,
-    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels, Subscription,
-    Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
+    Action, Anchor, Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AsyncWindowContext,
+    ClipboardItem, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Global, KeyContext,
+    Pixels, Subscription, Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
 };
 use language::LanguageRegistry;
 use language_model::LanguageModelRegistry;
@@ -87,6 +88,11 @@ use settings::{NotifyWhenAgentWaiting, Settings, SettingsStore, update_settings_
 
 use search::{BufferSearchBar, buffer_search::Deploy as DeployBufferSearch};
 use terminal::Event as TerminalEvent;
+
+use crate::terminal_agent_status::{
+    AGENT_CLI_ENV_VAR, AgentHookPayload, SOCKET_ENV_VAR, TERMINAL_ID_ENV_VAR, TerminalAgentState,
+    TerminalAgentStatus, add_claude_code_hooks,
+};
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
 use terminal_view::TerminalView;
@@ -249,6 +255,129 @@ pub struct AgentPanelTerminalInfo {
     pub has_notification: bool,
     pub custom_title: Option<SharedString>,
     pub working_directory: Option<PathBuf>,
+    /// The status reported by the CLI agent running in this terminal.
+    pub agent_status: TerminalAgentStatus,
+    pub agent_status_changed_at: DateTime<Utc>,
+    pub agent_status_message: Option<SharedString>,
+}
+
+fn install_claude_code_status_hooks(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    struct ClaudeCodeHooksToast;
+
+    let fs = workspace.app_state().fs.clone();
+    let claude_dir = paths::home_dir().join(".claude");
+    let settings_path = claude_dir.join("settings.json");
+    cx.spawn_in(window, async move |workspace, cx| {
+        let result = async {
+            let existing = if fs.is_file(&settings_path).await {
+                fs.load(&settings_path).await?
+            } else {
+                String::new()
+            };
+            let Some(updated) = add_claude_code_hooks(&existing)? else {
+                return anyhow::Ok(false);
+            };
+            fs.create_dir(&claude_dir).await?;
+            fs.atomic_write(settings_path.clone(), updated).await?;
+            anyhow::Ok(true)
+        }
+        .await;
+        let message = match &result {
+            Ok(true) => format!(
+                "Installed Claude Code status hooks in {}. Restart running Claude Code sessions to pick them up.",
+                settings_path.display()
+            ),
+            Ok(false) => "Claude Code status hooks are already installed.".to_string(),
+            Err(error) => format!(
+                "Failed to install Claude Code status hooks in {}: {error:#}",
+                settings_path.display()
+            ),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<ClaudeCodeHooksToast>(),
+                    message,
+                )
+                .autohide(),
+                cx,
+            );
+        })?;
+        result.map(|_| ())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Routes agent hook events, which arrive over the CLI socket, to the agent
+/// panel that owns the terminal they came from.
+#[derive(Default)]
+struct TerminalAgentHookRouter {
+    /// Set once Zed listens for hooks; terminals only get the hook
+    /// environment then.
+    socket_path: Option<PathBuf>,
+    terminals: HashMap<TerminalId, (WeakEntity<AgentPanel>, AnyWindowHandle)>,
+    _listener: Option<Task<()>>,
+}
+
+impl Global for TerminalAgentHookRouter {}
+
+/// Starts listening for status hooks of CLI agents running in agent panel
+/// terminals. Terminals spawned afterwards can report their agent's status.
+pub fn start_terminal_agent_hook_listener(cx: &mut App) {
+    #[cfg(unix)]
+    {
+        let socket_path = crate::terminal_agent_status::hook_socket_path();
+        let Some(mut messages) =
+            crate::terminal_agent_status::listen_for_hook_messages(&socket_path)
+        else {
+            return;
+        };
+        let listener = cx.spawn(async move |cx| {
+            while let Some(message) = messages.next().await {
+                cx.update(|cx| {
+                    if let Err(error) =
+                        handle_terminal_agent_hook(&message.terminal_id, &message.payload, cx)
+                    {
+                        log::debug!("ignoring agent hook event: {error:#}");
+                    }
+                });
+            }
+        });
+        let router = cx.default_global::<TerminalAgentHookRouter>();
+        router.socket_path = Some(socket_path);
+        router._listener = Some(listener);
+    }
+    #[cfg(not(unix))]
+    let _ = cx;
+}
+
+/// Applies a lifecycle hook payload sent by a CLI agent (see
+/// [`crate::terminal_agent_status`]) to the agent panel terminal identified by
+/// `terminal_id`.
+pub fn handle_terminal_agent_hook(
+    terminal_id: &str,
+    payload: &str,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let terminal_id = TerminalId::from_key_string(terminal_id)?;
+    let payload = AgentHookPayload::parse(payload)?;
+    let (panel, window) = cx
+        .try_global::<TerminalAgentHookRouter>()
+        .and_then(|router| router.terminals.get(&terminal_id).cloned())
+        .with_context(|| format!("unknown agent terminal {terminal_id}"))?;
+    let panel = panel
+        .upgrade()
+        .with_context(|| format!("agent panel for terminal {terminal_id} was released"))?;
+    window.update(cx, |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.apply_terminal_agent_hook(terminal_id, &payload, window, cx)
+        });
+    })?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -625,6 +754,9 @@ pub fn init(cx: &mut App) {
                             panel.show_thread_metadata(&ShowThreadMetadata, window, cx);
                         });
                     }
+                })
+                .register_action(|workspace, _: &InstallClaudeCodeStatusHooks, window, cx| {
+                    install_claude_code_status_hooks(workspace, window, cx);
                 })
                 .register_action(|workspace, _: &ShowAllSidebarThreadMetadata, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -1072,6 +1204,7 @@ struct AgentTerminal {
     working_directory: Option<PathBuf>,
     created_at: DateTime<Utc>,
     has_notification: bool,
+    agent_state: TerminalAgentState,
     search_bar: Option<Entity<BufferSearchBar>>,
     notification_tag: Option<NotificationTag>,
     notification_subscriptions: Vec<Subscription>,
@@ -2184,7 +2317,7 @@ impl AgentPanel {
         self.pending_terminal_spawn = Some(terminal_id);
         let terminal_working_directory = working_directory.clone();
         let init_command = Self::terminal_init_command(run_init_command, cx);
-        let terminal_task = self.create_terminal_shell(working_directory, cx);
+        let terminal_task = self.create_terminal_shell(terminal_id, working_directory, cx);
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
         let project = self.project.downgrade();
@@ -2237,6 +2370,7 @@ impl AgentPanel {
 
     fn create_terminal_shell(
         &mut self,
+        terminal_id: TerminalId,
         working_directory: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<terminal::Terminal>>> {
@@ -2251,9 +2385,82 @@ impl AgentPanel {
             });
         }
 
+        let agent_env = Self::terminal_agent_env(terminal_id, &self.project, cx);
         self.project.update(cx, |project, cx| {
-            project.create_terminal_shell(working_directory, cx)
+            project.create_terminal_shell_with_env(working_directory, agent_env, cx)
         })
+    }
+
+    /// Environment that lets CLI agents in the terminal report their status
+    /// back to Zed. Only local terminals get it: hooks running on a remote host
+    /// can't reach this machine's CLI socket.
+    fn terminal_agent_env(
+        terminal_id: TerminalId,
+        project: &Entity<Project>,
+        cx: &App,
+    ) -> HashMap<String, String> {
+        let mut env = HashMap::default();
+        if !project.read(cx).is_local() {
+            return env;
+        }
+        let Some(socket_path) = cx
+            .try_global::<TerminalAgentHookRouter>()
+            .and_then(|router| router.socket_path.clone())
+        else {
+            return env;
+        };
+        match cx.path_for_auxiliary_executable("cli") {
+            Ok(cli_path) => {
+                env.insert(
+                    SOCKET_ENV_VAR.to_string(),
+                    socket_path.to_string_lossy().into_owned(),
+                );
+                env.insert(TERMINAL_ID_ENV_VAR.to_string(), terminal_id.to_key_string());
+                env.insert(
+                    AGENT_CLI_ENV_VAR.to_string(),
+                    cli_path.to_string_lossy().into_owned(),
+                );
+            }
+            Err(error) => {
+                log::debug!("not reporting terminal agent status, no CLI binary: {error:#}");
+            }
+        }
+        env
+    }
+
+    fn apply_terminal_agent_hook(
+        &mut self,
+        terminal_id: TerminalId,
+        payload: &AgentHookPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        if !terminal.agent_state.apply_hook_payload(payload, Utc::now()) {
+            return;
+        }
+        let status = terminal.agent_state.status;
+        cx.emit(AgentPanelEvent::EntryChanged);
+        cx.notify();
+        match status {
+            TerminalAgentStatus::WaitingForInput
+            | TerminalAgentStatus::Done
+            | TerminalAgentStatus::Error => {
+                self.mark_terminal_notification(terminal_id, window, cx);
+            }
+            TerminalAgentStatus::Working | TerminalAgentStatus::Idle => {
+                // The user answered the agent (or started a new turn), so an
+                // outstanding "needs attention" notification is stale.
+                if let Some(terminal) = self.terminals.get_mut(&terminal_id)
+                    && terminal.has_notification
+                {
+                    terminal.has_notification = false;
+                    self.dismiss_terminal_notifications(terminal_id, cx);
+                }
+            }
+        }
     }
 
     fn terminal_init_command(run_init_command: bool, cx: &App) -> Option<String> {
@@ -2386,6 +2593,7 @@ impl AgentPanel {
             working_directory,
             created_at: created_at.unwrap_or_else(Utc::now),
             has_notification: false,
+            agent_state: TerminalAgentState::default(),
             search_bar: None,
             notification_tag: None,
             notification_subscriptions: Vec::new(),
@@ -2397,6 +2605,10 @@ impl AgentPanel {
         terminal.refresh_metadata(cx);
         terminal.report_started_terminal_program(terminal_id, source, cx);
         self.terminals.insert(terminal_id, terminal);
+        let route = (cx.weak_entity(), window.window_handle());
+        cx.default_global::<TerminalAgentHookRouter>()
+            .terminals
+            .insert(terminal_id, route);
         self.persist_terminal_metadata(terminal_id, cx);
         self.emit_terminal_thread_started(terminal_id, source, cx);
         if select {
@@ -3466,6 +3678,9 @@ impl AgentPanel {
                 has_notification: terminal.has_notification,
                 custom_title: terminal.custom_title(cx),
                 working_directory: terminal.working_directory.clone(),
+                agent_status: terminal.agent_state.status,
+                agent_status_changed_at: terminal.agent_state.changed_at,
+                agent_status_message: terminal.agent_state.message.clone().map(SharedString::from),
             })
             .collect()
     }
