@@ -1,4 +1,7 @@
+mod project_group_prefs;
 mod thread_switcher;
+
+use project_group_prefs::{ProjectColor, ProjectGroupPrefs};
 
 use acp_thread::ThreadStatus;
 use action_log::DiffStats;
@@ -1055,6 +1058,9 @@ impl Sidebar {
             AgentSettings::get_global(cx).threads_sidebar.default_width;
         cx.observe_global::<ClaudeCodeHooksStatus>(|_, cx| cx.notify())
             .detach();
+        ProjectGroupPrefs::init(cx);
+        cx.observe_global::<ProjectGroupPrefs>(|this, cx| this.schedule_update_entries(false, cx))
+            .detach();
         cx.observe_global::<SettingsStore>(move |this, cx| {
             let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
             if previous_default_width != width {
@@ -1726,7 +1732,9 @@ impl Sidebar {
             (icon, icon_from_external_svg)
         };
 
-        let groups = mw.project_groups(cx);
+        let mut groups = mw.project_groups(cx);
+        // Pinned projects come first; otherwise the user's manual order holds.
+        groups.sort_by_key(|group| !ProjectGroupPrefs::get(&group.key, cx).pinned);
         let mut live_terminal_infos: HashMap<TerminalId, AgentPanelTerminalInfo> = HashMap::new();
         for workspace in &workspaces {
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
@@ -2615,6 +2623,24 @@ impl Sidebar {
             }
         };
 
+        let rendered = match self.group_color_for_entry(ix, cx) {
+            Some(color) => div()
+                .relative()
+                .w_full()
+                .child(rendered)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(color.hsla()),
+                )
+                .into_any_element(),
+            None => rendered,
+        };
+
         if is_group_header_after_first {
             v_flex()
                 .w_full()
@@ -2624,6 +2650,19 @@ impl Sidebar {
                 .into_any_element()
         } else {
             rendered
+        }
+    }
+
+    /// The color tag of the project group that the entry at `ix` belongs to.
+    fn group_color_for_entry(&self, ix: usize, cx: &App) -> Option<ProjectColor> {
+        let header_ix = match self.contents.project_header_indices.binary_search(&ix) {
+            Ok(pos) => self.contents.project_header_indices[pos],
+            Err(0) => return None,
+            Err(pos) => self.contents.project_header_indices[pos - 1],
+        };
+        match self.contents.entries.get(header_ix)? {
+            ListEntry::ProjectHeader { key, .. } => ProjectGroupPrefs::get(key, cx).color,
+            ListEntry::Thread(_) | ListEntry::Terminal(_) => None,
         }
     }
 
@@ -2755,6 +2794,13 @@ impl Sidebar {
                     .w_full()
                     .gap_1()
                     .child(label)
+                    .when(ProjectGroupPrefs::get(key, cx).pinned, |this| {
+                        this.child(
+                            Icon::new(IconName::Pin)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
                         this.child(icon)
                     })
@@ -3583,6 +3629,38 @@ impl Sidebar {
                                             defer_menu_dismissal(&move_down_weak_menu, window, cx);
                                         }),
                                 )
+                        });
+
+                        let prefs = ProjectGroupPrefs::get(&project_group_key, menu_cx);
+                        let pin_key = project_group_key.clone();
+                        let pin_weak_menu = weak_menu.clone();
+                        let menu = menu.separator().entry(
+                            if prefs.pinned {
+                                "Unpin Project"
+                            } else {
+                                "Pin Project to Top"
+                            },
+                            None,
+                            move |window, cx| {
+                                ProjectGroupPrefs::set_pinned(&pin_key, !prefs.pinned, cx);
+                                defer_menu_dismissal(&pin_weak_menu, window, cx);
+                            },
+                        );
+                        let menu = ProjectColor::ALL.into_iter().fold(menu, |menu, color| {
+                            let color_key = project_group_key.clone();
+                            let color_weak_menu = weak_menu.clone();
+                            menu.item(
+                                ContextMenuEntry::new(format!("Color: {}", color.label()))
+                                    .icon(IconName::Circle)
+                                    .icon_color(Color::Custom(color.hsla()))
+                                    .toggleable(IconPosition::End, prefs.color == Some(color))
+                                    .handler(move |window, cx| {
+                                        let new_color =
+                                            (prefs.color != Some(color)).then_some(color);
+                                        ProjectGroupPrefs::set_color(&color_key, new_color, cx);
+                                        defer_menu_dismissal(&color_weak_menu, window, cx);
+                                    }),
+                            )
                         });
 
                         let project_group_key = project_group_key.clone();

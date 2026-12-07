@@ -4925,6 +4925,57 @@ async fn test_attention_section_orders_and_cycles_agents(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_pinned_projects_come_first_and_keep_colors(cx: &mut TestAppContext) {
+    let (fs, project_a) = init_multi_project_test(&["/project-a", "/project-b"], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    cx.run_until_parked();
+
+    let header_keys = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ListEntry::ProjectHeader { key, label, .. } => {
+                        Some((key.clone(), label.to_string()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let headers = header_keys(cx);
+    assert_eq!(headers.len(), 2);
+    let (last_key, last_label) = headers[1].clone();
+
+    cx.update(|_, cx| {
+        ProjectGroupPrefs::set_pinned(&last_key, true, cx);
+        ProjectGroupPrefs::set_color(&last_key, Some(ProjectColor::Teal), cx);
+    });
+    cx.run_until_parked();
+
+    let headers = header_keys(cx);
+    assert_eq!(
+        headers[0].1, last_label,
+        "the pinned project moves to the top"
+    );
+    let color = sidebar.read_with(cx, |sidebar, cx| sidebar.group_color_for_entry(0, cx));
+    assert_eq!(color, Some(ProjectColor::Teal));
+
+    cx.update(|_, cx| ProjectGroupPrefs::set_pinned(&last_key, false, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        header_keys(cx)[1].1,
+        last_label,
+        "unpinning restores the order"
+    );
+}
+
+#[gpui::test]
 async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
