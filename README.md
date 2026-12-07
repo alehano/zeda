@@ -41,6 +41,16 @@ Remote (SSH) projects don't get the hook environment yet: hooks running on the r
 
 </details>
 
+**Runs next to stock Zed**
+
+Zeda is a separate app (`Zeda.app`, bundle id `dev.zeda.Zeda`) with its own config (`~/.config/zeda`) and data (`~/Library/Application Support/Zeda`) directories, so it never touches your Zed settings, threads or extensions. On the first launch it copies your Zed settings, keymap, tasks, snippets, themes and prompts once; after that the two are independent. It is built from the dev channel, so it never auto-updates to an official Zed release.
+
+Build and install on macOS:
+
+```sh
+./script/bundle-mac -i   # builds a release bundle and installs /Applications/Zeda.app
+```
+
 ### Roadmap
 
 1. ~~Live agent status in the sidebar~~ (done)

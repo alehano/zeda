@@ -4,15 +4,16 @@
 mod reliability;
 mod watcher_debug;
 mod zed;
+mod zeda_first_run;
 
-// Ensure the binary name stays in sync with APP_NAME so that the paths used
-// at runtime (data dir, config dir, etc.) match what the binary is called.
+// Zeda keeps the `zed` binary name (the bundle and the CLI look for it) but
+// uses its own APP_NAME for data and config directories, so it doesn't share
+// user data with a stock Zed install. Upstream asserts the two match.
 const _: () = assert!(
     paths::APP_NAME_LOWERCASE
         .as_bytes()
-        .eq_ignore_ascii_case(env!("CARGO_BIN_NAME").as_bytes()),
-    "paths::APP_NAME_LOWERCASE must match the binary name. \
-     Forks: update APP_NAME in crates/paths/src/paths.rs when renaming the binary.",
+        .eq_ignore_ascii_case(b"zeda"),
+    "Zeda must keep its own APP_NAME in crates/paths/src/paths.rs",
 );
 
 use agent_ui::AgentPanel;
@@ -293,6 +294,9 @@ fn main() {
         }
     }
 
+    if restart_arguments.is_empty() {
+        zeda_first_run::import_zed_config_on_first_run(paths::config_dir());
+    }
     let file_errors = init_paths();
     if !file_errors.is_empty() {
         files_not_created_on_launch(file_errors);
