@@ -18,7 +18,8 @@ use agent_ui::threads_archive_view::{
 };
 use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo,
-    AgentThreadSource, ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE,
+    AgentThreadSource, ArchiveSelectedThread, ClaudeCodeHooksOnboarding, ClaudeCodeHooksStatus,
+    CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, InstallClaudeCodeStatusHooks,
     NewTerminalThread, NewThread, RenameSelectedThread, TerminalAgentStatus, TerminalId, ThreadId,
     ThreadImportModal, ThreadTitleRegenerationResult, channels_with_threads,
     import_threads_from_other_channels,
@@ -71,9 +72,10 @@ use util::paths::PathExt as _;
 use workspace::notifications::NotifyTaskExt as _;
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
-    MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
-    ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
-    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
+    MultiWorkspaceEvent, NextAttention, NextProject, NextThread, Open, OpenMode, PreviousProject,
+    PreviousThread, ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar,
+    SidebarSide, Toast, ToggleWorkspaceSidebar, Workspace, notifications::NotificationId,
+    sidebar_side_context_menu,
 };
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
@@ -509,9 +511,46 @@ impl From<TerminalEntry> for ListEntry {
     }
 }
 
+/// Why an agent shows up in the "Needs attention" section. The order of the
+/// variants is the order of the section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AttentionReason {
+    /// Blocked on the user. The longest wait comes first.
+    Waiting,
+    /// The turn failed. The oldest failure comes first.
+    Error,
+    /// Finished while the user was elsewhere. The newest comes first.
+    Finished,
+}
+
+/// An agent in the "Needs attention" section, across all project groups.
+#[derive(Clone)]
+struct AttentionItem {
+    /// The same row the project tree shows for this agent.
+    entry: ListEntry,
+    project_label: SharedString,
+    reason: AttentionReason,
+    since: DateTime<Utc>,
+}
+
+impl AttentionItem {
+    fn sort_key(&self) -> (AttentionReason, i64) {
+        let timestamp = self.since.timestamp_millis();
+        match self.reason {
+            AttentionReason::Waiting | AttentionReason::Error => (self.reason, timestamp),
+            AttentionReason::Finished => (self.reason, -timestamp),
+        }
+    }
+
+    fn is_same_agent(&self, active: &ActiveEntry) -> bool {
+        active.matches_entry(&self.entry)
+    }
+}
+
 #[derive(Default)]
 struct SidebarContents {
     entries: Vec<ListEntry>,
+    attention: Vec<AttentionItem>,
     notified_threads: HashSet<agent_ui::ThreadId>,
     notified_terminals: HashSet<TerminalId>,
     project_header_indices: Vec<usize>,
@@ -1014,6 +1053,8 @@ impl Sidebar {
 
         let mut previous_default_width =
             AgentSettings::get_global(cx).threads_sidebar.default_width;
+        cx.observe_global::<ClaudeCodeHooksStatus>(|_, cx| cx.notify())
+            .detach();
         cx.observe_global::<SettingsStore>(move |this, cx| {
             let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
             if previous_default_width != width {
@@ -1734,6 +1775,7 @@ impl Sidebar {
             }
         }
 
+        let mut attention: Vec<AttentionItem> = Vec::new();
         for group in &groups {
             let group_key = &group.key;
             let group_workspaces = &group.workspaces;
@@ -2106,6 +2148,41 @@ impl Sidebar {
                 }
             }
 
+            for terminal in &terminals {
+                let reason = match terminal.agent_status {
+                    TerminalAgentStatus::WaitingForInput => Some(AttentionReason::Waiting),
+                    TerminalAgentStatus::Error => Some(AttentionReason::Error),
+                    _ if terminal.has_notification => Some(AttentionReason::Finished),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    attention.push(AttentionItem {
+                        entry: ListEntry::Terminal(terminal.clone()),
+                        project_label: label.clone().into(),
+                        reason,
+                        since: terminal.agent_status_changed_at,
+                    });
+                }
+            }
+            for thread in &threads {
+                let reason = match thread.status {
+                    AgentThreadStatus::WaitingForConfirmation => Some(AttentionReason::Waiting),
+                    AgentThreadStatus::Error => Some(AttentionReason::Error),
+                    _ if notified_threads.contains(&thread.metadata.thread_id) => {
+                        Some(AttentionReason::Finished)
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    attention.push(AttentionItem {
+                        entry: ListEntry::Thread(thread.clone()),
+                        project_label: label.clone().into(),
+                        reason,
+                        since: Self::thread_display_time(&thread.metadata),
+                    });
+                }
+            }
+
             let has_visible_rows = !threads.is_empty() || !terminals.is_empty();
             let has_stored_thread_rows = !should_load_threads && !has_visible_rows && {
                 let store = ThreadMetadataStore::global(cx).read(cx);
@@ -2274,8 +2351,11 @@ impl Sidebar {
 
         self.live_thread_statuses = new_live_statuses;
 
+        attention.sort_by_key(AttentionItem::sort_key);
+
         self.contents = SidebarContents {
             entries,
+            attention,
             notified_threads,
             notified_terminals,
             project_header_indices,
@@ -7629,8 +7709,19 @@ impl Sidebar {
             None => 0,
         };
 
-        let entry_ix = thread_indices[next_pos];
-        match &self.contents.entries[entry_ix] {
+        let entry = self.contents.entries[thread_indices[next_pos]].clone();
+        self.activate_list_entry(&entry, window, cx);
+    }
+
+    /// Activates the thread or terminal of a row, opening its workspace if
+    /// needed.
+    fn activate_list_entry(
+        &mut self,
+        entry: &ListEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
             ListEntry::Thread(thread) => {
                 let metadata = thread.metadata.clone();
                 match &thread.workspace {
@@ -7661,6 +7752,153 @@ impl Sidebar {
             }
             ListEntry::ProjectHeader { .. } => {}
         }
+    }
+
+    fn cycle_attention_impl(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let attention = &self.contents.attention;
+        if attention.is_empty() {
+            return;
+        }
+        let current = self
+            .active_entry
+            .as_ref()
+            .and_then(|active| attention.iter().position(|item| item.is_same_agent(active)));
+        let count = attention.len();
+        let next = match current {
+            Some(pos) if forward => (pos + 1) % count,
+            Some(pos) => (pos + count - 1) % count,
+            None if forward => 0,
+            None => count - 1,
+        };
+        let entry = attention[next].entry.clone();
+        self.activate_list_entry(&entry, window, cx);
+    }
+
+    fn render_attention_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const MAX_VISIBLE: usize = 8;
+
+        let attention = &self.contents.attention;
+        if attention.is_empty() || self.has_filter_query(cx) {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        let sidebar_bg = colors.panel_background;
+        let border_color = colors.border_variant;
+        let rows: Vec<AnyElement> = attention
+            .iter()
+            .take(MAX_VISIBLE)
+            .enumerate()
+            .map(|(ix, item)| self.render_attention_row(ix, item, sidebar_bg, cx))
+            .collect();
+        let next_attention_button = IconButton::new("next-attention", IconName::ArrowDown)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .tooltip(Tooltip::for_action_title(
+                "Go to Next Agent Needing Attention",
+                &NextAttention,
+            ))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.cycle_attention_impl(true, window, cx);
+            }));
+        let hidden = attention.len().saturating_sub(MAX_VISIBLE);
+        let waiting = attention
+            .iter()
+            .filter(|item| item.reason == AttentionReason::Waiting)
+            .count();
+
+        Some(
+            v_flex()
+                .id("sidebar-attention")
+                .w_full()
+                .pb_1()
+                .border_b_1()
+                .border_color(border_color)
+                .child(
+                    h_flex()
+                        .px_2()
+                        .pt_1()
+                        .gap_1()
+                        .child(
+                            Label::new("Needs Attention")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .when(waiting > 0, |this| {
+                            this.child(
+                                Label::new(format!("{waiting} waiting"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Warning),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(next_attention_button),
+                )
+                .children(rows)
+                .when(hidden > 0, |this| {
+                    this.child(
+                        div().px_2().child(
+                            Label::new(format!("+{hidden} more"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_attention_row(
+        &self,
+        ix: usize,
+        item: &AttentionItem,
+        sidebar_bg: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let timestamp = format_history_entry_timestamp(item.since);
+        let is_active = self
+            .active_entry
+            .as_ref()
+            .is_some_and(|active| item.is_same_agent(active));
+        let (title, icon, icon_char, status, status_message) = match &item.entry {
+            ListEntry::Terminal(terminal) => {
+                let display_title = terminal.metadata.display_title();
+                let (icon_char, title) = match split_leading_icon_char(&display_title, &[]) {
+                    Some((icon_char, title, _)) => (Some(icon_char), title),
+                    None => (None, display_title),
+                };
+                (
+                    title,
+                    IconName::Terminal,
+                    icon_char,
+                    terminal.thread_status(),
+                    terminal.agent_status_message.clone(),
+                )
+            }
+            ListEntry::Thread(thread) => (
+                thread.metadata.display_title(),
+                thread.icon,
+                None,
+                thread.status,
+                None,
+            ),
+            ListEntry::ProjectHeader { .. } => return gpui::Empty.into_any_element(),
+        };
+        let entry = item.entry.clone();
+        ThreadItem::new(SharedString::from(format!("attention-{ix}")), title)
+            .base_bg(sidebar_bg)
+            .icon(icon)
+            .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
+            .status(status)
+            .status_message(status_message)
+            .notified(item.reason == AttentionReason::Finished)
+            .project_name(item.project_label.clone())
+            .timestamp(timestamp)
+            .selected(is_active)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.selection = None;
+                this.activate_list_entry(&entry, window, cx);
+            }))
+            .into_any_element()
     }
 
     fn on_next_thread(&mut self, _: &NextThread, window: &mut Window, cx: &mut Context<Self>) {
@@ -8014,6 +8252,33 @@ impl Sidebar {
         )
     }
 
+    fn should_render_claude_code_hooks_onboarding(&self, cx: &App) -> bool {
+        let hooks_missing = cx
+            .try_global::<ClaudeCodeHooksStatus>()
+            .is_some_and(|status| status.installed == Some(false));
+        hooks_missing
+            && !ClaudeCodeHooksOnboarding::dismissed(cx)
+            && self
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::Terminal(_)))
+    }
+
+    fn render_claude_code_hooks_onboarding(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        render_import_onboarding_banner(
+            "claude-code-hooks",
+            "See what Claude Code is doing",
+            "Show whether each Claude Code session is working, waiting for you, or done. Adds a hook to ~/.claude/settings.json.",
+            "Install Hooks",
+            |_, _window, cx| ClaudeCodeHooksOnboarding::dismiss(cx),
+            |_, window, cx| {
+                window.dispatch_action(Box::new(InstallClaudeCodeStatusHooks), cx);
+            },
+            cx,
+        )
+    }
+
     fn should_render_cross_channel_import_onboarding(&self, cx: &App) -> bool {
         !CrossChannelImportOnboarding::dismissed(cx)
             && !self.cross_channel_import_channels.is_empty()
@@ -8319,6 +8584,10 @@ impl WorkspaceSidebar for Sidebar {
         self.cycle_thread_impl(forward, window, cx);
     }
 
+    fn cycle_attention(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_attention_impl(forward, window, cx);
+    }
+
     fn import_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // An open switcher may be previewing another workspace, and its
         // focus-loss handler would switch back once the modal takes focus,
@@ -8472,6 +8741,9 @@ impl Render for Sidebar {
             .map(|this| match &self.view {
                 SidebarView::ThreadList => this
                     .child(self.render_sidebar_header(no_open_projects, window, cx))
+                    .when(!no_open_projects, |this| {
+                        this.children(self.render_attention_section(cx))
+                    })
                     .map(|this| {
                         if no_open_projects {
                             this.child(self.render_empty_state(cx))
@@ -8512,7 +8784,11 @@ impl Render for Sidebar {
                     .import_banners_use_verbose_labels
                     .get_or_insert(show_acp && show_cross_channel);
 
-                this.when(show_acp, |this| {
+                let show_hooks = self.should_render_claude_code_hooks_onboarding(cx);
+                this.when(show_hooks, |this| {
+                    this.child(self.render_claude_code_hooks_onboarding(cx))
+                })
+                .when(show_acp, |this| {
                     this.child(self.render_acp_import_onboarding(verbose, cx))
                 })
                 .when(show_cross_channel, |this| {

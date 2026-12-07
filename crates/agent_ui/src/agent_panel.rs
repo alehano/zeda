@@ -261,6 +261,57 @@ pub struct AgentPanelTerminalInfo {
     pub agent_status_message: Option<SharedString>,
 }
 
+/// Whether Zeda's status hooks are present in `~/.claude/settings.json`.
+/// `None` until the file has been checked.
+#[derive(Default)]
+pub struct ClaudeCodeHooksStatus {
+    pub installed: Option<bool>,
+}
+
+impl Global for ClaudeCodeHooksStatus {}
+
+/// Dismisses the sidebar banner that offers to install Claude Code hooks.
+pub struct ClaudeCodeHooksOnboarding;
+
+impl Dismissable for ClaudeCodeHooksOnboarding {
+    const KEY: &'static str = "dismissed-claude-code-hooks-onboarding";
+}
+
+impl ClaudeCodeHooksOnboarding {
+    pub fn dismissed(cx: &App) -> bool {
+        <Self as Dismissable>::dismissed(cx)
+    }
+
+    pub fn dismiss(cx: &mut App) {
+        <Self as Dismissable>::set_dismissed(true, cx);
+    }
+}
+
+fn claude_code_settings_path() -> PathBuf {
+    paths::home_dir().join(".claude").join("settings.json")
+}
+
+/// Re-reads `~/.claude/settings.json` to find out whether the status hooks
+/// are installed.
+pub fn refresh_claude_code_hooks_status(cx: &mut App) {
+    let settings_path = claude_code_settings_path();
+    let task = cx.background_spawn(async move {
+        std::fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|settings| add_claude_code_hooks(&settings).ok())
+            .is_some_and(|missing_hooks| missing_hooks.is_none())
+    });
+    cx.spawn(async move |cx| {
+        let installed = task.await;
+        cx.update(|cx| {
+            cx.set_global(ClaudeCodeHooksStatus {
+                installed: Some(installed),
+            })
+        });
+    })
+    .detach();
+}
+
 fn install_claude_code_status_hooks(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -286,6 +337,7 @@ fn install_claude_code_status_hooks(
             anyhow::Ok(true)
         }
         .await;
+        cx.update(|_, cx| refresh_claude_code_hooks_status(cx)).ok();
         let message = match &result {
             Ok(true) => format!(
                 "Installed Claude Code status hooks in {}. Restart running Claude Code sessions to pick them up.",
@@ -350,6 +402,7 @@ pub fn start_terminal_agent_hook_listener(cx: &mut App) {
         let router = cx.default_global::<TerminalAgentHookRouter>();
         router.socket_path = Some(socket_path);
         router._listener = Some(listener);
+        refresh_claude_code_hooks_status(cx);
     }
     #[cfg(not(unix))]
     let _ = cx;

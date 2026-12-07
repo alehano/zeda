@@ -4843,6 +4843,88 @@ async fn test_terminal_agent_hooks_update_sidebar_status(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_attention_section_orders_and_cycles_agents(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let mut insert = |title: &str, cx: &mut VisualTestContext| {
+        panel
+            .update_in(cx, |panel, window, cx| {
+                panel.insert_test_terminal(title, true, window, cx)
+            })
+            .expect("test terminal should be inserted")
+    };
+    let finished = insert("Finished", cx);
+    let waiting = insert("Waiting", cx);
+    let working = insert("Working", cx);
+    insert("Shell", cx);
+    cx.run_until_parked();
+
+    let send_hook = |terminal_id: TerminalId, json: &str, cx: &mut VisualTestContext| {
+        cx.cx
+            .update(|cx| agent_ui::handle_terminal_agent_hook(&terminal_id.to_string(), json, cx))
+            .expect("hook should be routed");
+        cx.run_until_parked();
+    };
+    send_hook(
+        finished,
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#,
+        cx,
+    );
+    send_hook(
+        finished,
+        r#"{"hook_event_name":"Stop","session_id":"a"}"#,
+        cx,
+    );
+    send_hook(
+        working,
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"b"}"#,
+        cx,
+    );
+    send_hook(
+        waiting,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"c","tool_name":"Bash"}"#,
+        cx,
+    );
+
+    let attention_titles = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .attention
+                .iter()
+                .map(|item| match &item.entry {
+                    ListEntry::Terminal(terminal) => terminal.metadata.display_title().to_string(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    // Waiting agents come first, a working agent doesn't need attention.
+    assert_eq!(attention_titles(cx), vec!["Waiting", "Finished"]);
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.cycle_attention_impl(true, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _cx| {
+        assert_eq!(panel.active_terminal_id(), Some(waiting));
+    });
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.cycle_attention_impl(true, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _cx| {
+        assert_eq!(panel.active_terminal_id(), Some(finished));
+    });
+    // Looking at the finished agent acknowledges it.
+    assert_eq!(attention_titles(cx), vec!["Waiting"]);
+}
+
+#[gpui::test]
 async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
