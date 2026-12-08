@@ -2583,10 +2583,23 @@ impl AgentPanel {
         let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
             return;
         };
+        let previous_status = terminal.agent_state.status;
         if !terminal.agent_state.apply_hook_payload(payload, Utc::now()) {
+            log::debug!(
+                target: "zeda_attention",
+                "terminal {terminal_id:?}: ignored {:?} hook (session {:?})",
+                payload.hook_event_name,
+                payload.session_id
+            );
             return;
         }
         let status = terminal.agent_state.status;
+        log::info!(
+            target: "zeda_attention",
+            "terminal {terminal_id:?}: {:?} hook (session {:?}) {previous_status:?} -> {status:?}",
+            payload.hook_event_name,
+            payload.session_id
+        );
         cx.emit(AgentPanelEvent::EntryChanged);
         cx.notify();
         notify_terminal_attention_changed(cx);
@@ -2602,6 +2615,10 @@ impl AgentPanel {
                 if let Some(terminal) = self.terminals.get_mut(&terminal_id)
                     && terminal.has_notification
                 {
+                    log::info!(
+                        target: "zeda_attention",
+                        "terminal {terminal_id:?}: notification cleared by {status:?} hook"
+                    );
                     terminal.has_notification = false;
                     self.dismiss_terminal_notifications(terminal_id, cx);
                 }
@@ -2778,6 +2795,10 @@ impl AgentPanel {
         let had_notification = terminal.has_notification;
         terminal.has_notification = false;
         if had_notification {
+            log::info!(
+                target: "zeda_attention",
+                "terminal {terminal_id:?}: notification cleared by activating it"
+            );
             self.dismiss_terminal_notifications(terminal_id, cx);
         }
         self.set_base_view(BaseView::Terminal { terminal_id }, focus, window, cx);
@@ -2819,6 +2840,7 @@ impl AgentPanel {
             self.pending_terminal_spawn = None;
         }
         self.dismiss_terminal_notifications(terminal_id, cx);
+        log::info!(target: "zeda_attention", "terminal {terminal_id:?}: removed from panel");
         if self.terminals.remove(&terminal_id).is_none() {
             return;
         }
@@ -2898,6 +2920,10 @@ impl AgentPanel {
                     return;
                 }
                 if terminal.agent_state.mark_interrupted(Utc::now()) {
+                    log::info!(
+                        target: "zeda_attention",
+                        "terminal {terminal_id:?}: turn treated as interrupted (title)"
+                    );
                     cx.emit(AgentPanelEvent::EntryChanged);
                     cx.notify();
                     notify_terminal_attention_changed(cx);
@@ -3176,6 +3202,10 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         if self.active_terminal_visible(terminal_id, window, cx) {
+            log::info!(
+                target: "zeda_attention",
+                "terminal {terminal_id:?}: not notified, it is visible"
+            );
             return;
         }
         let newly_notified = {
@@ -3185,6 +3215,7 @@ impl AgentPanel {
             if terminal.has_notification {
                 false
             } else {
+                log::info!(target: "zeda_attention", "terminal {terminal_id:?}: notified");
                 terminal.has_notification = true;
                 true
             }
@@ -3425,6 +3456,10 @@ impl AgentPanel {
             && let Some(terminal) = self.terminals.get_mut(&terminal_id)
             && terminal.has_notification
         {
+            log::info!(
+                target: "zeda_attention",
+                "terminal {terminal_id:?}: notification cleared, it became visible"
+            );
             terminal.has_notification = false;
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
@@ -4874,7 +4909,13 @@ impl AgentPanel {
                     self._active_thread_focus_subscription =
                         Some(
                             cx.on_focus_in(&focus_handle, window, move |this, _window, cx| {
-                                if let Some(terminal) = this.terminals.get_mut(&terminal_id) {
+                                if let Some(terminal) = this.terminals.get_mut(&terminal_id)
+                                    && terminal.has_notification
+                                {
+                                    log::info!(
+                                        target: "zeda_attention",
+                                        "terminal {terminal_id:?}: notification cleared by focus"
+                                    );
                                     terminal.has_notification = false;
                                 }
                                 cx.emit(AgentPanelEvent::ActiveViewFocused);

@@ -577,6 +577,25 @@ impl AttentionItem {
         }
     }
 
+    /// Identifies the agent across rebuilds, so a row keeps its element id
+    /// (and a click in progress keeps its target) when the list reorders.
+    fn stable_id(&self) -> SharedString {
+        match &self.target {
+            AttentionTarget::Local(ListEntry::Terminal(terminal)) => {
+                format!("attention-terminal-{:?}", terminal.metadata.terminal_id).into()
+            }
+            AttentionTarget::Local(ListEntry::Thread(thread)) => {
+                format!("attention-thread-{:?}", thread.metadata.thread_id).into()
+            }
+            AttentionTarget::Local(ListEntry::ProjectHeader { label, .. }) => {
+                format!("attention-project-{label}").into()
+            }
+            AttentionTarget::OtherWindow(agent) => {
+                format!("attention-other-{:?}", agent.terminal_id).into()
+            }
+        }
+    }
+
     fn is_same_agent(&self, active: &ActiveEntry) -> bool {
         match &self.target {
             AttentionTarget::Local(entry) => active.matches_entry(entry),
@@ -2419,6 +2438,16 @@ impl Sidebar {
 
         attention.extend(self.attention_in_other_windows(cx));
         attention.sort_by_key(AttentionItem::sort_key);
+        let ids = |items: &[AttentionItem]| {
+            items
+                .iter()
+                .map(AttentionItem::stable_id)
+                .collect::<Vec<_>>()
+        };
+        let new_ids = ids(&attention);
+        if new_ids != ids(&self.contents.attention) {
+            log::info!(target: "zeda_attention", "attention list: {new_ids:?}");
+        }
 
         self.contents = SidebarContents {
             entries,
@@ -7984,6 +8013,12 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        log::info!(
+            target: "zeda_attention",
+            "opening {} from the attention list of {} agents",
+            item.stable_id(),
+            self.contents.attention.len()
+        );
         match &item.target {
             AttentionTarget::Local(entry) => self.activate_list_entry(entry, window, cx),
             AttentionTarget::OtherWindow(agent) => {
@@ -8089,8 +8124,7 @@ impl Sidebar {
         let rows: Vec<AnyElement> = attention
             .iter()
             .take(MAX_VISIBLE)
-            .enumerate()
-            .map(|(ix, item)| self.render_attention_row(ix, item, sidebar_bg, cx))
+            .map(|item| self.render_attention_row(item, sidebar_bg, cx))
             .collect();
         let next_attention_button = IconButton::new("next-attention", IconName::ArrowDown)
             .icon_size(IconSize::Small)
@@ -8151,7 +8185,6 @@ impl Sidebar {
 
     fn render_attention_row(
         &self,
-        ix: usize,
         item: &AttentionItem,
         sidebar_bg: gpui::Hsla,
         cx: &mut Context<Self>,
@@ -8195,7 +8228,7 @@ impl Sidebar {
             }
         };
         let item = item.clone();
-        ThreadItem::new(SharedString::from(format!("attention-{ix}")), title)
+        ThreadItem::new(item.stable_id(), title)
             .base_bg(sidebar_bg)
             .icon(icon)
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))

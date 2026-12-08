@@ -4927,6 +4927,214 @@ async fn test_attention_section_orders_and_cycles_agents(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_attention_survives_opening_one_agent_and_a_new_project(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let mut insert = |title: &str, cx: &mut VisualTestContext| {
+        panel
+            .update_in(cx, |panel, window, cx| {
+                panel.insert_test_terminal(title, true, window, cx)
+            })
+            .expect("test terminal should be inserted")
+    };
+    let first = insert("First", cx);
+    let second = insert("Second", cx);
+    let third = insert("Third", cx);
+    insert("Shell", cx);
+    cx.run_until_parked();
+
+    let send_hook = |terminal_id: TerminalId, json: &str, cx: &mut VisualTestContext| {
+        cx.cx
+            .update(|cx| agent_ui::handle_terminal_agent_hook(&terminal_id.to_string(), json, cx))
+            .expect("hook should be routed");
+        cx.run_until_parked();
+    };
+    for (terminal_id, session) in [(first, "a"), (second, "b")] {
+        send_hook(
+            terminal_id,
+            &format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{session}"}}"#),
+            cx,
+        );
+        send_hook(
+            terminal_id,
+            &format!(r#"{{"hook_event_name":"Stop","session_id":"{session}"}}"#),
+            cx,
+        );
+    }
+    send_hook(
+        third,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"c","tool_name":"Bash"}"#,
+        cx,
+    );
+
+    let attention_titles = |cx: &mut VisualTestContext| {
+        let mut titles = sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .attention
+                .iter()
+                .map(|item| match &item.target {
+                    AttentionTarget::Local(ListEntry::Terminal(terminal)) => {
+                        terminal.metadata.display_title().to_string()
+                    }
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+        });
+        titles.sort();
+        titles
+    };
+    assert_eq!(attention_titles(cx), vec!["First", "Second", "Third"]);
+
+    // Clicking one agent in the attention section acknowledges only that one.
+    let first_item = sidebar.read_with(cx, |sidebar, _cx| {
+        sidebar
+            .contents
+            .attention
+            .iter()
+            .find(|item| {
+                matches!(&item.target,
+                AttentionTarget::Local(ListEntry::Terminal(terminal))
+                    if terminal.metadata.terminal_id == first)
+            })
+            .cloned()
+            .expect("first terminal needs attention")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_attention_item(&first_item, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(attention_titles(cx), vec!["Second", "Third"]);
+
+    // Opening another project doesn't acknowledge anything.
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/other-project", serde_json::json!({ "src": {} }))
+        .await;
+    add_test_project("/other-project", &fs, &multi_workspace, cx).await;
+    cx.run_until_parked();
+    assert_eq!(attention_titles(cx), vec!["Second", "Third"]);
+}
+
+#[gpui::test]
+async fn test_opening_one_attention_item_keeps_the_others(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project-a", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project-b", serde_json::json!({ "src": {} }))
+        .await;
+    let workspace_b = add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    let panel_b = add_agent_panel(&workspace_b, cx);
+    cx.run_until_parked();
+
+    let insert = |panel: &Entity<AgentPanel>, title: &str, cx: &mut VisualTestContext| {
+        panel
+            .update_in(cx, |panel, window, cx| {
+                panel.insert_test_terminal(title, true, window, cx)
+            })
+            .expect("test terminal should be inserted")
+    };
+    let a1 = insert(&panel_a, "A1", cx);
+    let a2 = insert(&panel_a, "A2", cx);
+    insert(&panel_a, "A shell", cx);
+    let b1 = insert(&panel_b, "B1", cx);
+    let b2 = insert(&panel_b, "B2", cx);
+    insert(&panel_b, "B shell", cx);
+    cx.run_until_parked();
+
+    let send_hook = |terminal_id: TerminalId, json: &str, cx: &mut VisualTestContext| {
+        cx.cx
+            .update(|cx| agent_ui::handle_terminal_agent_hook(&terminal_id.to_string(), json, cx))
+            .expect("hook should be routed");
+        cx.run_until_parked();
+    };
+    for (terminal_id, session) in [(a1, "a1"), (a2, "a2"), (b1, "b1")] {
+        send_hook(
+            terminal_id,
+            &format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{session}"}}"#),
+            cx,
+        );
+        send_hook(
+            terminal_id,
+            &format!(r#"{{"hook_event_name":"Stop","session_id":"{session}"}}"#),
+            cx,
+        );
+    }
+    send_hook(
+        b2,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"b2","tool_name":"Bash"}"#,
+        cx,
+    );
+
+    let attention = |cx: &mut VisualTestContext| {
+        let mut titles = sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .attention
+                .iter()
+                .map(|item| match &item.target {
+                    AttentionTarget::Local(ListEntry::Terminal(terminal)) => {
+                        terminal.metadata.display_title().to_string()
+                    }
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+        });
+        titles.sort();
+        titles
+    };
+    assert_eq!(attention(cx), vec!["A1", "A2", "B1", "B2"]);
+
+    let click = |terminal_id: TerminalId, cx: &mut VisualTestContext| {
+        let item = sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .attention
+                .iter()
+                .find(|item| {
+                    matches!(&item.target,
+                        AttentionTarget::Local(ListEntry::Terminal(terminal))
+                            if terminal.metadata.terminal_id == terminal_id)
+                })
+                .cloned()
+                .expect("agent should need attention")
+        });
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            sidebar.activate_attention_item(&item, window, cx);
+        });
+        cx.run_until_parked();
+    };
+
+    click(a1, cx);
+    panel_a.read_with(cx, |panel, _cx| {
+        assert_eq!(panel.active_terminal_id(), Some(a1))
+    });
+    assert_eq!(attention(cx), vec!["A2", "B1", "B2"]);
+
+    click(b1, cx);
+    panel_b.read_with(cx, |panel, _cx| {
+        assert_eq!(panel.active_terminal_id(), Some(b1))
+    });
+    assert_eq!(attention(cx), vec!["A2", "B2"]);
+
+    click(a2, cx);
+    panel_a.read_with(cx, |panel, _cx| {
+        assert_eq!(panel.active_terminal_id(), Some(a2))
+    });
+    assert_eq!(attention(cx), vec!["B2"]);
+
+    // Opening another project acknowledges nothing.
+    fs.insert_tree("/project-c", serde_json::json!({ "src": {} }))
+        .await;
+    add_test_project("/project-c", &fs, &multi_workspace, cx).await;
+    assert_eq!(attention(cx), vec!["B2"]);
+}
+
+#[gpui::test]
 async fn test_pinned_projects_come_first_and_keep_colors(cx: &mut TestAppContext) {
     let (fs, project_a) = init_multi_project_test(&["/project-a", "/project-b"], cx).await;
     let (multi_workspace, cx) =
