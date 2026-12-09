@@ -63,7 +63,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{
-    AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
+    AgentThreadStatus, ContextMenu, ContextMenuEntry, Divider, GradientFade,
     HighlightedLabel, KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, ScrollAxes,
     Scrollbars, Tab, ThreadItem, ThreadItemWorktreeInfo, TintColor, Tooltip, WithScrollbar,
     prelude::*, render_modifiers, right_click_menu,
@@ -2980,12 +2980,14 @@ impl Sidebar {
                         this.child(icon)
                     })
                     .when(is_collapsed, |this| {
+                        // Static: a spinner here would redraw the whole window
+                        // every frame for as long as any agent in the project
+                        // works.
                         this.when(has_running_threads, |this| {
                             this.child(
-                                Icon::new(IconName::LoadCircle)
+                                Icon::new(IconName::PlayFilled)
                                     .size(IconSize::XSmall)
-                                    .color(Color::Muted)
-                                    .with_rotate_animation(2),
+                                    .color(Color::Muted),
                             )
                         })
                         .when(waiting_thread_count > 0, |this| {
@@ -7390,6 +7392,7 @@ impl Sidebar {
             .worktrees(worktrees)
             .timestamp(timestamp)
             .status(status)
+            .animate_running(false)
             .status_message(terminal.status_message())
             .details(terminal.details())
             .notified(terminal.has_notification)
@@ -8414,6 +8417,7 @@ impl Sidebar {
             .icon(icon)
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
             .status(status)
+            .animate_running(terminal_id.is_none())
             .status_message(status_message)
             .details(details)
             .preview(preview)

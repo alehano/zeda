@@ -49,6 +49,7 @@ pub struct ThreadItem {
     timestamp: SharedString,
     notified: bool,
     status: AgentThreadStatus,
+    animate_running: bool,
     status_message: Option<SharedString>,
     details: Option<SharedString>,
     preview: Option<SharedString>,
@@ -89,6 +90,7 @@ impl ThreadItem {
             details: None,
             preview: None,
             status: AgentThreadStatus::default(),
+            animate_running: true,
             selected: false,
             focused: false,
             hovered: false,
@@ -166,6 +168,14 @@ impl ThreadItem {
 
     pub fn status(mut self, status: AgentThreadStatus) -> Self {
         self.status = status;
+        self
+    }
+
+    /// Whether a running row spins its icon. A spinning icon redraws the
+    /// whole window every frame, which is too costly for rows that stay
+    /// running for a long time (CLI agents in terminals).
+    pub fn animate_running(mut self, animate: bool) -> Self {
+        self.animate_running = animate;
         self
     }
 
@@ -358,7 +368,15 @@ impl RenderOnce for ThreadItem {
             None
         };
 
-        let icon = if self.status == AgentThreadStatus::Running {
+        let icon = if self.status == AgentThreadStatus::Running && !self.animate_running {
+            icon_container()
+                .child(
+                    Icon::new(IconName::PlayFilled)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .into_any_element()
+        } else if self.status == AgentThreadStatus::Running {
             icon_container()
                 .child(
                     Icon::new(IconName::LoadCircle)
