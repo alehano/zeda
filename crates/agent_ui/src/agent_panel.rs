@@ -94,7 +94,7 @@ use terminal::Event as TerminalEvent;
 use crate::terminal_agent_status::{
     AGENT_CLI_ENV_VAR, AgentHookPayload, AgentSession, SOCKET_ENV_VAR, TERMINAL_ID_ENV_VAR,
     TerminalAgentKind, TerminalAgentState, TerminalAgentStatus, add_claude_code_hooks,
-    add_codex_hooks,
+    add_codex_hooks, display_text,
 };
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
@@ -264,6 +264,22 @@ pub struct AgentPanelTerminalInfo {
     pub agent_status_message: Option<SharedString>,
     /// The agent is working but hasn't reported anything for a long time.
     pub agent_stalled: bool,
+    /// Which agent reports through the hooks, once it has.
+    pub agent_kind: Option<TerminalAgentKind>,
+    /// What the agent is doing right now, e.g. "Bash: cargo test · 8m".
+    pub agent_activity: Option<SharedString>,
+    pub agent_last_prompt: Option<SharedString>,
+    pub agent_last_reply: Option<SharedString>,
+    /// The finished turn ended with a question.
+    pub agent_asked_question: bool,
+    pub agent_background_tasks: usize,
+    /// Waiting for a permission decision that the sidebar can give.
+    pub agent_awaiting_permission: bool,
+    /// The user put the agent's current state off ("Not now").
+    pub attention_snoozed: bool,
+    /// An agent runs in the terminal, but its hooks never reported: the
+    /// session started before the hooks were installed.
+    pub agent_status_unavailable: bool,
 }
 
 /// Whether Zeda's status hooks are present in `~/.claude/settings.json`.
@@ -290,6 +306,58 @@ impl ClaudeCodeHooksOnboarding {
     pub fn dismiss(cx: &mut App) {
         <Self as Dismissable>::set_dismissed(true, cx);
     }
+}
+
+/// How long a Codex permission request must go unanswered by Auto Review
+/// before Zeda shows it as waiting for the user.
+const CODEX_PERMISSION_SETTLE_TIME: Duration = Duration::from_secs(3);
+
+/// How long an agent may run in a terminal without any hook before Zeda says
+/// that its status is unavailable.
+const AGENT_HOOK_SILENCE_SECONDS: i64 = 20;
+
+/// How long the shell must stay in the foreground before Zeda decides that
+/// the agent exited.
+const AGENT_EXIT_CONFIRM_TIME: Duration = Duration::from_secs(2);
+
+/// Foreground processes that mean no agent runs in the terminal.
+fn is_shell_process(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('-'),
+        "zsh" | "bash" | "fish" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh" | "login"
+    )
+}
+
+/// Whether the agent's permission prompt is on screen: a question about
+/// running something and a "Yes" option.
+fn permission_prompt_visible(terminal: &terminal::Terminal) -> bool {
+    const PROMPT_PHRASES: &[&str] = &[
+        "do you want",
+        "would you like",
+        "allow",
+        "approve",
+        "proceed",
+        "permission",
+    ];
+    if !terminal.is_pty() {
+        // Display-only terminals (tests) have no screen to check.
+        return true;
+    }
+    if terminal
+        .foreground_process_command_name()
+        .as_deref()
+        .is_some_and(is_shell_process)
+    {
+        return false;
+    }
+    let lines = terminal.last_n_non_empty_lines(20);
+    let text = lines.join("\n").to_lowercase();
+    PROMPT_PHRASES.iter().any(|phrase| text.contains(phrase)) && text.contains("yes")
+}
+
+/// Foreground processes that are CLI agents Zeda gets hooks from.
+fn is_agent_process(name: &str) -> bool {
+    matches!(name, "claude" | "codex")
 }
 
 fn claude_code_settings_path() -> PathBuf {
@@ -357,7 +425,13 @@ fn install_claude_code_status_hooks(
                 return anyhow::Ok(false);
             };
             fs.create_dir(&claude_dir).await?;
-            fs.atomic_write(settings_path.clone(), updated).await?;
+            // Write through a symlink (e.g. into a dotfiles repo) rather than
+            // replacing it.
+            let target = fs
+                .canonicalize(&settings_path)
+                .await
+                .unwrap_or_else(|_| settings_path.clone());
+            fs.atomic_write(target, updated).await?;
             anyhow::Ok(true)
         }
         .await;
@@ -374,7 +448,11 @@ fn install_claude_code_status_hooks(
             let Some(updated) = add_codex_hooks(&existing)? else {
                 return anyhow::Ok(Some(false));
             };
-            fs.atomic_write(codex_config_path.clone(), updated).await?;
+            let target = fs
+                .canonicalize(&codex_config_path)
+                .await
+                .unwrap_or_else(|_| codex_config_path.clone());
+            fs.atomic_write(target, updated).await?;
             anyhow::Ok(Some(true))
         }
         .await;
@@ -1422,6 +1500,16 @@ struct AgentTerminal {
     /// continues it or starts another one.
     restored_session: Option<AgentSession>,
     resume_prompt_dismissed: bool,
+    agent_kind: Option<TerminalAgentKind>,
+    /// The state (`agent_state.generation`) the user put off.
+    snoozed_generation: Option<u64>,
+    /// Since when the foreground process is a CLI agent.
+    agent_process_since: Option<DateTime<Utc>>,
+    /// A check whether the agent exited is scheduled.
+    exit_check_pending: bool,
+    /// A Codex permission request waiting to see whether Auto Review
+    /// answers it: its number and the tool call it is about.
+    pending_codex_permission: Option<(u64, Option<String>)>,
     search_bar: Option<Entity<BufferSearchBar>>,
     notification_tag: Option<NotificationTag>,
     notification_subscriptions: Vec<Subscription>,
@@ -2657,12 +2745,106 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Codex asks its hooks before Auto Review decides, so most permission
+        // requests are approved without the user. Only a request that nothing
+        // follows is really waiting for them.
+        if agent_kind == TerminalAgentKind::Codex {
+            let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+                return;
+            };
+            if payload.hook_event_name == "PermissionRequest" {
+                let request_number = terminal
+                    .pending_codex_permission
+                    .as_ref()
+                    .map_or(0, |(number, _)| number + 1);
+                terminal.pending_codex_permission =
+                    Some((request_number, payload.tool_use_id.clone()));
+                self.settle_codex_permission(terminal_id, request_number, payload, window, cx);
+                return;
+            }
+            // The request is answered once its tool runs or is denied, or the
+            // turn ends.
+            let resolves_request = match &terminal.pending_codex_permission {
+                Some((_, Some(tool_use_id))) => {
+                    payload.tool_use_id.as_deref() == Some(tool_use_id.as_str())
+                        || !matches!(
+                            payload.hook_event_name.as_str(),
+                            "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+                        )
+                }
+                Some((_, None)) => true,
+                None => false,
+            };
+            if resolves_request {
+                terminal.pending_codex_permission = None;
+            }
+        }
+        self.apply_settled_terminal_agent_hook(terminal_id, agent_kind, payload, window, cx);
+    }
+
+    fn settle_codex_permission(
+        &mut self,
+        terminal_id: TerminalId,
+        request_number: u64,
+        payload: &AgentHookPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent_kind = TerminalAgentKind::Codex;
+        {
+            let payload = payload.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(CODEX_PERMISSION_SETTLE_TIME)
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    let still_pending = this.terminals.get(&terminal_id).is_some_and(|terminal| {
+                        terminal
+                            .pending_codex_permission
+                            .as_ref()
+                            .is_some_and(|(number, _)| *number == request_number)
+                    });
+                    if still_pending {
+                        this.apply_settled_terminal_agent_hook(
+                            terminal_id,
+                            agent_kind,
+                            &payload,
+                            window,
+                            cx,
+                        );
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn apply_settled_terminal_agent_hook(
+        &mut self,
+        terminal_id: TerminalId,
+        agent_kind: TerminalAgentKind,
+        payload: &AgentHookPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
             return;
         };
         let previous_status = terminal.agent_state.status;
+        let display_before = terminal.agent_state.display_key();
         let status_changed = terminal.agent_state.apply_hook_payload(payload, Utc::now());
+        if !status_changed && terminal.agent_state.display_key() != display_before {
+            // What the agent does changed (a tool started or ended) without
+            // a status change: the tooltips must still update.
+            cx.emit(AgentPanelEvent::EntryChanged);
+            cx.notify();
+        }
         let status = terminal.agent_state.status;
+        if terminal.agent_state.session_id.is_some() && terminal.agent_kind != Some(agent_kind) {
+            terminal.agent_kind = Some(agent_kind);
+            cx.notify();
+        }
         if terminal.agent_state.record_session(agent_kind, payload) {
             log::info!(
                 target: "zeda_attention",
@@ -2726,6 +2908,15 @@ impl AgentPanel {
     ) -> Option<String> {
         match self.pending_restored_sessions.get(&terminal_id) {
             Some((session, true)) => Some(session.resume_command()),
+            // The terminal offers to resume its conversation; an init command
+            // that starts an agent would leave the Resume button nowhere to
+            // type into.
+            Some((_, false))
+                if AgentSettings::get_global(cx).terminal_session_resume
+                    == TerminalSessionResume::Prompt =>
+            {
+                None
+            }
             _ => Self::terminal_init_command(run_init_command, cx),
         }
     }
@@ -2833,7 +3024,7 @@ impl AgentPanel {
                 | TerminalEvent::BreadcrumbsChanged => {
                     this.refresh_terminal_metadata(terminal_id, cx);
                     this.report_terminal_program(terminal_id, source, cx);
-                    this.observe_terminal_agent_title(terminal_id, cx);
+                    this.observe_terminal_agent_title(terminal_id, window, cx);
                 }
                 TerminalEvent::Bell => this.mark_terminal_notification(terminal_id, window, cx),
                 TerminalEvent::CloseTerminal => {
@@ -2869,6 +3060,11 @@ impl AgentPanel {
             agent_state: TerminalAgentState::default(),
             restored_session,
             resume_prompt_dismissed,
+            agent_kind: None,
+            snoozed_generation: None,
+            agent_process_since: None,
+            exit_check_pending: false,
+            pending_codex_permission: None,
             search_bar: None,
             notification_tag: None,
             notification_subscriptions: Vec::new(),
@@ -2893,6 +3089,122 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Puts off the agent's current state: a finished turn counts as seen; a
+    /// question or an error leaves "Needs Attention" until the agent's state
+    /// changes again.
+    pub fn snooze_terminal_attention(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        let blocked = matches!(
+            terminal.agent_state.status,
+            TerminalAgentStatus::WaitingForInput | TerminalAgentStatus::Error
+        );
+        if blocked {
+            terminal.snoozed_generation = Some(terminal.agent_state.generation);
+        }
+        if terminal.has_notification {
+            terminal.has_notification = false;
+            self.dismiss_terminal_notifications(terminal_id, cx);
+        }
+        log::info!(target: "zeda_attention", "terminal {terminal_id:?}: put off by the user");
+        cx.emit(AgentPanelEvent::EntryChanged);
+        cx.notify();
+        notify_terminal_attention_changed(cx);
+    }
+
+    /// Marks every finished turn as seen. Agents that wait for the user or
+    /// failed stay.
+    pub fn acknowledge_finished_terminals(&mut self, cx: &mut Context<Self>) {
+        let finished: Vec<TerminalId> = self
+            .terminals
+            .iter()
+            .filter(|(_, terminal)| {
+                terminal.has_notification
+                    && !matches!(
+                        terminal.agent_state.status,
+                        TerminalAgentStatus::WaitingForInput | TerminalAgentStatus::Error
+                    )
+            })
+            .map(|(terminal_id, _)| *terminal_id)
+            .collect();
+        if finished.is_empty() {
+            return;
+        }
+        for terminal_id in finished {
+            if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
+                terminal.has_notification = false;
+            }
+            self.dismiss_terminal_notifications(terminal_id, cx);
+        }
+        cx.emit(AgentPanelEvent::EntryChanged);
+        cx.notify();
+        notify_terminal_attention_changed(cx);
+    }
+
+    /// Answers the permission prompt the agent shows, as if the user pressed
+    /// Enter (the highlighted "Yes") or Escape ("No") in the terminal.
+    ///
+    /// Returns `false`, without typing anything, unless the prompt is still
+    /// on screen: the user may have answered it in the terminal already, and
+    /// a stray Enter or Escape would go to whatever comes next.
+    pub fn answer_terminal_permission(
+        &mut self,
+        terminal_id: TerminalId,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const RETRY_AFTER: Duration = Duration::from_secs(4);
+
+        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+            return false;
+        };
+        if terminal.agent_state.status != TerminalAgentStatus::WaitingForInput
+            || !terminal.agent_state.awaiting_permission
+        {
+            return false;
+        }
+        let terminal_handle = terminal.view.read(cx).terminal().clone();
+        if !permission_prompt_visible(terminal_handle.read(cx)) {
+            log::info!(
+                target: "zeda_attention",
+                "terminal {terminal_id:?}: no permission prompt on screen, not answering"
+            );
+            return false;
+        }
+        // Answer once: the next hook says what happened.
+        terminal.agent_state.awaiting_permission = false;
+        let generation = terminal.agent_state.generation;
+        let input: &'static [u8] = if allow { b"\r" } else { b"\x1b" };
+        log::info!(
+            target: "zeda_attention",
+            "terminal {terminal_id:?}: permission {} from the sidebar",
+            if allow { "allowed" } else { "denied" }
+        );
+        terminal_handle.update(cx, |terminal, _| terminal.input(input));
+        cx.emit(AgentPanelEvent::EntryChanged);
+        cx.notify();
+        notify_terminal_attention_changed(cx);
+
+        // If the keystroke got lost, offer the buttons again.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RETRY_AFTER).await;
+            this.update(cx, |this, cx| {
+                if let Some(terminal) = this.terminals.get_mut(&terminal_id)
+                    && terminal.agent_state.generation == generation
+                    && terminal.agent_state.status == TerminalAgentStatus::WaitingForInput
+                {
+                    terminal.agent_state.awaiting_permission = true;
+                    cx.emit(AgentPanelEvent::EntryChanged);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
     fn resume_restored_session(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
         let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
             return;
@@ -2900,9 +3212,25 @@ impl AgentPanel {
         let Some(session) = terminal.restored_session.clone() else {
             return;
         };
-        terminal.resume_prompt_dismissed = true;
-        let input = Self::terminal_init_command_input(session.resume_command());
         let terminal_handle = terminal.view.read(cx).terminal().clone();
+        // Only type into a shell prompt: if a program runs in the foreground,
+        // the command would go to it.
+        let foreground = terminal_handle.read(cx).foreground_process_command_name();
+        if foreground
+            .as_deref()
+            .is_some_and(|process| !is_shell_process(process))
+        {
+            log::info!(
+                target: "zeda_attention",
+                "terminal {terminal_id:?}: not resuming, {foreground:?} runs in the foreground"
+            );
+            return;
+        }
+        terminal.resume_prompt_dismissed = true;
+        // Ctrl-U first clears whatever is typed at the prompt, so it isn't
+        // run together with the resume command.
+        let mut input = b"\x15".to_vec();
+        input.extend(Self::terminal_init_command_input(session.resume_command()));
         terminal_handle.update(cx, |terminal, _| {
             terminal.input(input);
         });
@@ -3100,9 +3428,113 @@ impl AgentPanel {
 
     /// Detects a turn that ended without a `Stop` hook (the user pressed Esc)
     /// from the agent's terminal title.
-    fn observe_terminal_agent_title(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+    /// Tracks whether an agent process runs in the terminal: to tell when
+    /// its hooks never report, when the user exits it, and when it exits in
+    /// the middle of a turn without saying so (a crash, `kill`).
+    fn observe_terminal_agent_process(
+        &mut self,
+        terminal_id: TerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        let process = terminal
+            .view
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .foreground_process_command_name();
+        let is_agent = process.as_deref().is_some_and(is_agent_process);
+        let is_shell = process.as_deref().is_some_and(is_shell_process);
+        if is_agent && terminal.agent_process_since.is_none() {
+            terminal.agent_process_since = Some(Utc::now());
+            // Re-check once the hooks had time to report, so "no status"
+            // shows up even if nothing else redraws the sidebar.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(AGENT_HOOK_SILENCE_SECONDS as u64 + 1))
+                    .await;
+                this.update(cx, |_, cx| {
+                    cx.emit(AgentPanelEvent::EntryChanged);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        } else if is_shell && terminal.agent_process_since.take().is_some() {
+            // The agent is gone and its shell is back: if it was between
+            // turns, the user exited it, so there is nothing to resume.
+            let is_busy = matches!(
+                terminal.agent_state.status,
+                TerminalAgentStatus::Working | TerminalAgentStatus::WaitingForInput
+            );
+            if !is_busy && terminal.agent_state.resumable_session.take().is_some() {
+                log::info!(
+                    target: "zeda_attention",
+                    "terminal {terminal_id:?}: agent exited, forgetting its session"
+                );
+                self.persist_terminal_metadata(terminal_id, cx);
+            }
+        }
+
+        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        let is_busy = matches!(
+            terminal.agent_state.status,
+            TerminalAgentStatus::Working | TerminalAgentStatus::WaitingForInput
+        );
+        if !is_busy || !is_shell || terminal.exit_check_pending {
+            return;
+        }
+        terminal.exit_check_pending = true;
+        let observed_at = Utc::now();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(AGENT_EXIT_CONFIRM_TIME).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(terminal) = this.terminals.get_mut(&terminal_id) else {
+                    return;
+                };
+                terminal.exit_check_pending = false;
+                if terminal.agent_state.last_event_at > observed_at {
+                    return;
+                }
+                let process = terminal
+                    .view
+                    .read(cx)
+                    .terminal()
+                    .read(cx)
+                    .foreground_process_command_name();
+                if !process.as_deref().is_some_and(is_shell_process) {
+                    return;
+                }
+                if terminal.agent_state.mark_exited(Utc::now()) {
+                    log::info!(
+                        target: "zeda_attention",
+                        "terminal {terminal_id:?}: agent exited mid-turn"
+                    );
+                    cx.emit(AgentPanelEvent::EntryChanged);
+                    cx.notify();
+                    notify_terminal_attention_changed(cx);
+                    this.mark_terminal_notification(terminal_id, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn observe_terminal_agent_title(
+        &mut self,
+        terminal_id: TerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         const STOP_HOOK_GRACE: Duration = Duration::from_secs(3);
 
+        self.observe_terminal_agent_process(terminal_id, window, cx);
         let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
             return;
         };
@@ -3513,11 +3945,28 @@ impl AgentPanel {
                 .next()
                 .map(|worktree| worktree.read(cx).root_name_str().to_string())
         });
+        let detail = self.terminals.get(&terminal_id).and_then(|terminal| {
+            let state = &terminal.agent_state;
+            match state.status {
+                TerminalAgentStatus::WaitingForInput | TerminalAgentStatus::Error => {
+                    state.message.clone()
+                }
+                TerminalAgentStatus::Done => state.last_reply.clone(),
+                _ => None,
+            }
+            .and_then(|detail| display_text(&detail, 120))
+        });
+        let body = match (project_name, detail) {
+            (Some(project_name), Some(detail)) => format!("{project_name} \u{00b7} {detail}"),
+            (Some(project_name), None) => project_name,
+            (None, Some(detail)) => detail,
+            (None, None) => String::new(),
+        };
         super::system_notifications::show(
             cx,
             tag.clone(),
             title.clone(),
-            project_name.unwrap_or_default().into(),
+            body.into(),
             move |cx| {
                 if let Some(panel) = panel.upgrade() {
                     panel.update(cx, |panel, cx| {
@@ -4130,6 +4579,7 @@ impl AgentPanel {
     }
 
     pub fn terminals(&self, cx: &App) -> Vec<AgentPanelTerminalInfo> {
+        let now = Utc::now();
         self.terminals
             .iter()
             .map(|(id, terminal)| AgentPanelTerminalInfo {
@@ -4142,7 +4592,23 @@ impl AgentPanel {
                 agent_status: terminal.agent_state.status,
                 agent_status_changed_at: terminal.agent_state.changed_at,
                 agent_status_message: terminal.agent_state.message.clone().map(SharedString::from),
-                agent_stalled: terminal.agent_state.is_stalled(Utc::now()),
+                agent_stalled: terminal.agent_state.is_stalled(now),
+                agent_kind: terminal.agent_kind,
+                agent_activity: terminal.agent_state.activity(now).map(SharedString::from),
+                agent_last_prompt: terminal.agent_state.last_prompt.clone().map(SharedString::from),
+                agent_last_reply: terminal.agent_state.last_reply.clone().map(SharedString::from),
+                agent_asked_question: terminal.agent_state.status == TerminalAgentStatus::Done
+                    && terminal.agent_state.asked_question,
+                agent_background_tasks: terminal.agent_state.background_tasks,
+                agent_awaiting_permission: terminal.agent_state.status
+                    == TerminalAgentStatus::WaitingForInput
+                    && terminal.agent_state.awaiting_permission,
+                attention_snoozed: terminal.snoozed_generation
+                    == Some(terminal.agent_state.generation),
+                agent_status_unavailable: terminal.agent_state.session_id.is_none()
+                    && terminal.agent_process_since.is_some_and(|since| {
+                        now - since > chrono::Duration::seconds(AGENT_HOOK_SILENCE_SECONDS)
+                    }),
             })
             .collect()
     }
@@ -8745,7 +9211,7 @@ mod tests {
         });
         assert_eq!(
             terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
-            vec![b"claude --resume session-1\r".to_vec()]
+            vec![b"\x15claude --resume session-1\r".to_vec()]
         );
 
         // Once the resumed agent reports in, the old session is no longer
@@ -8817,6 +9283,240 @@ mod tests {
             terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
             vec![b"codex resume 0199a213-81c0-7800-8aa1-bbab2a035a53\r".to_vec()]
         );
+    }
+
+    async fn restored_test_terminal(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> (TerminalId, Entity<terminal::Terminal>) {
+        let metadata = restored_terminal_metadata(None);
+        let terminal_id = metadata.terminal_id;
+        panel
+            .update_in(cx, |panel, window, cx| {
+                panel.restore_test_terminal(
+                    metadata,
+                    false,
+                    AgentThreadSource::AgentPanel,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .expect("test terminal should be restored");
+        cx.run_until_parked();
+        let terminal = panel.read_with(cx, |panel, cx| {
+            panel
+                .terminals
+                .get(&terminal_id)
+                .expect("terminal exists")
+                .view
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        terminal.update(cx, |terminal, _| terminal.take_input_log());
+        (terminal_id, terminal)
+    }
+
+    fn send_hook(
+        panel: &Entity<AgentPanel>,
+        terminal_id: TerminalId,
+        agent_kind: TerminalAgentKind,
+        json: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        let payload = AgentHookPayload::parse(json).expect("valid payload");
+        panel.update_in(cx, |panel, window, cx| {
+            panel.apply_terminal_agent_hook(terminal_id, agent_kind, &payload, window, cx)
+        });
+    }
+
+    fn terminal_info(
+        panel: &Entity<AgentPanel>,
+        terminal_id: TerminalId,
+        cx: &mut VisualTestContext,
+    ) -> AgentPanelTerminalInfo {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .terminals(cx)
+                .into_iter()
+                .find(|info| info.id == terminal_id)
+                .expect("terminal info exists")
+        })
+    }
+
+    #[gpui::test]
+    async fn test_answering_a_permission_from_outside_the_terminal(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let (terminal_id, terminal) = restored_test_terminal(&panel, &mut cx).await;
+        let claude = TerminalAgentKind::ClaudeCode;
+        send_hook(&panel, terminal_id, claude, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#, &mut cx);
+        send_hook(
+            &panel,
+            terminal_id,
+            claude,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"Bash"}"#,
+            &mut cx,
+        );
+        assert!(terminal_info(&panel, terminal_id, &mut cx).agent_awaiting_permission);
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.answer_terminal_permission(terminal_id, true, cx);
+            // A second click before the agent reacts must not type again.
+            panel.answer_terminal_permission(terminal_id, true, cx);
+        });
+        assert_eq!(
+            terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
+            vec![b"\r".to_vec()]
+        );
+        assert!(!terminal_info(&panel, terminal_id, &mut cx).agent_awaiting_permission);
+
+        // A question isn't a yes/no: there is nothing to answer for the user.
+        send_hook(
+            &panel,
+            terminal_id,
+            claude,
+            r#"{"hook_event_name":"PreToolUse","session_id":"a","tool_name":"AskUserQuestion"}"#,
+            &mut cx,
+        );
+        panel.update(&mut cx, |panel, cx| {
+            panel.answer_terminal_permission(terminal_id, false, cx)
+        });
+        assert!(
+            terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_snoozing_and_acknowledging_attention(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let (waiting_id, _) = restored_test_terminal(&panel, &mut cx).await;
+        let (finished_id, _) = restored_test_terminal(&panel, &mut cx).await;
+        let claude = TerminalAgentKind::ClaudeCode;
+        send_hook(&panel, waiting_id, claude, r#"{"hook_event_name":"UserPromptSubmit","session_id":"w"}"#, &mut cx);
+        send_hook(
+            &panel,
+            waiting_id,
+            claude,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"w","tool_name":"Bash"}"#,
+            &mut cx,
+        );
+        send_hook(&panel, finished_id, claude, r#"{"hook_event_name":"UserPromptSubmit","session_id":"f"}"#, &mut cx);
+        send_hook(&panel, finished_id, claude, r#"{"hook_event_name":"Stop","session_id":"f"}"#, &mut cx);
+        panel.update(&mut cx, |panel, _| {
+            for terminal in panel.terminals.values_mut() {
+                terminal.has_notification = true;
+            }
+        });
+
+        panel.update(&mut cx, |panel, cx| panel.snooze_terminal_attention(waiting_id, cx));
+        assert!(terminal_info(&panel, waiting_id, &mut cx).attention_snoozed);
+
+        panel.update(&mut cx, |panel, cx| panel.acknowledge_finished_terminals(cx));
+        assert!(!terminal_info(&panel, finished_id, &mut cx).has_notification);
+
+        // The next state change brings the snoozed agent back.
+        send_hook(
+            &panel,
+            waiting_id,
+            claude,
+            r#"{"hook_event_name":"PostToolUse","session_id":"w","tool_name":"Bash"}"#,
+            &mut cx,
+        );
+        send_hook(
+            &panel,
+            waiting_id,
+            claude,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"w","tool_name":"Edit"}"#,
+            &mut cx,
+        );
+        assert!(!terminal_info(&panel, waiting_id, &mut cx).attention_snoozed);
+    }
+
+    #[gpui::test]
+    async fn test_codex_permission_requests_settle_before_waiting(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let (terminal_id, _) = restored_test_terminal(&panel, &mut cx).await;
+        let codex = TerminalAgentKind::Codex;
+        send_hook(&panel, terminal_id, codex, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c"}"#, &mut cx);
+
+        // Auto Review approves: the tool runs right away.
+        send_hook(
+            &panel,
+            terminal_id,
+            codex,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"c","tool_name":"Bash"}"#,
+            &mut cx,
+        );
+        send_hook(
+            &panel,
+            terminal_id,
+            codex,
+            r#"{"hook_event_name":"PreToolUse","session_id":"c","tool_name":"Bash","tool_use_id":"1"}"#,
+            &mut cx,
+        );
+        cx.executor().advance_clock(CODEX_PERMISSION_SETTLE_TIME * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            terminal_info(&panel, terminal_id, &mut cx).agent_status,
+            TerminalAgentStatus::Working
+        );
+
+        // Nothing follows: the user has to decide.
+        send_hook(
+            &panel,
+            terminal_id,
+            codex,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"c","tool_name":"Bash"}"#,
+            &mut cx,
+        );
+        assert_eq!(
+            terminal_info(&panel, terminal_id, &mut cx).agent_status,
+            TerminalAgentStatus::Working
+        );
+        cx.executor().advance_clock(CODEX_PERMISSION_SETTLE_TIME * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            terminal_info(&panel, terminal_id, &mut cx).agent_status,
+            TerminalAgentStatus::WaitingForInput
+        );
+
+        // Another tool finishing doesn't answer a request about a new one.
+        send_hook(
+            &panel,
+            terminal_id,
+            codex,
+            r#"{"hook_event_name":"PostToolUse","session_id":"c","tool_name":"Bash","tool_use_id":"1"}"#,
+            &mut cx,
+        );
+        send_hook(
+            &panel,
+            terminal_id,
+            codex,
+            r#"{"hook_event_name":"PreToolUse","session_id":"c","tool_name":"Read","tool_use_id":"2"}"#,
+            &mut cx,
+        );
+        send_hook(
+            &panel,
+            terminal_id,
+            codex,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"c","tool_name":"Bash","tool_use_id":"3"}"#,
+            &mut cx,
+        );
+        send_hook(
+            &panel,
+            terminal_id,
+            codex,
+            r#"{"hook_event_name":"PostToolUse","session_id":"c","tool_name":"Read","tool_use_id":"2"}"#,
+            &mut cx,
+        );
+        cx.executor().advance_clock(CODEX_PERMISSION_SETTLE_TIME * 2);
+        cx.run_until_parked();
+        let info = terminal_info(&panel, terminal_id, &mut cx);
+        assert_eq!(info.agent_status, TerminalAgentStatus::WaitingForInput);
+        assert!(info.agent_awaiting_permission);
     }
 
     /// Exercises the real `spawn_terminal` path with a genuine shell PTY (not the

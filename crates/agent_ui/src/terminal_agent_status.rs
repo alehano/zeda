@@ -199,7 +199,7 @@ impl TerminalAgentStatus {
 }
 
 /// The subset of a Claude Code hook payload that Zed cares about.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct AgentHookPayload {
     #[serde(default)]
     pub hook_event_name: String,
@@ -224,6 +224,20 @@ pub struct AgentHookPayload {
     /// Why a `SessionEnd` fired.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Pairs a `PreToolUse` with its `PostToolUse`.
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+    #[serde(default)]
+    pub tool_input: Option<Value>,
+    /// The prompt of a `UserPromptSubmit`.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The agent's last message, on `Stop`.
+    #[serde(default)]
+    pub last_assistant_message: Option<String>,
+    /// Background work still running when a turn stops (Claude Code).
+    #[serde(default)]
+    pub background_tasks: Option<Vec<Value>>,
 }
 
 fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -261,8 +275,141 @@ pub struct TerminalAgentState {
     pub last_event_at: DateTime<Utc>,
     /// The conversation to continue after Zed restarts.
     pub resumable_session: Option<AgentSession>,
+    /// Tool calls that started and haven't finished yet, oldest first.
+    pub tools_in_flight: Vec<ToolCall>,
+    /// Subagents and workflows still running after the turn stopped. The
+    /// agent counts as working until they finish.
+    pub background_tasks: usize,
+    /// The user's last prompt, shortened for display.
+    pub last_prompt: Option<String>,
+    /// The agent's last message, shortened for display.
+    pub last_reply: Option<String>,
+    /// The finished turn ended with a question to the user.
+    pub asked_question: bool,
+    /// Waiting for a permission decision (as opposed to an answer), which
+    /// can be given from the sidebar.
+    pub awaiting_permission: bool,
+    /// Advances with every change of the status or its message, so a
+    /// decision about one state (e.g. "not now") doesn't carry over to the
+    /// next request.
+    pub generation: u64,
     /// Whether the terminal title showed a busy glyph during the current turn.
     saw_busy_title: bool,
+}
+
+/// A tool call in progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    /// e.g. "Bash: cargo test -p agent_ui".
+    pub label: String,
+    pub started_at: DateTime<Utc>,
+}
+
+/// After this long a single tool call is called out as long-running.
+pub const LONG_RUNNING_TOOL_AFTER: chrono::Duration = chrono::Duration::minutes(30);
+
+/// How long display text from the agent (prompts, replies, tool input) may
+/// get.
+const MAX_DISPLAY_TEXT_LEN: usize = 200;
+
+/// Collapses whitespace, drops markdown decoration and shortens `text` for
+/// a tooltip or a one-line preview.
+pub fn display_text(text: &str, max_len: usize) -> Option<String> {
+    let mut output = String::new();
+    for word in text.split_whitespace() {
+        let word = word.trim_matches(|character| matches!(character, '*' | '`' | '_' | '#' | '>'));
+        if word.is_empty() {
+            continue;
+        }
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(word);
+    }
+    if output.is_empty() {
+        return None;
+    }
+    if output.chars().count() > max_len {
+        let mut shortened: String = output.chars().take(max_len.saturating_sub(1)).collect();
+        // Cut at a word boundary when there is one.
+        if let Some(last_space) = shortened.rfind(' ') {
+            shortened.truncate(last_space);
+        }
+        shortened = shortened.trim_end().to_string();
+        shortened.push('\u{2026}');
+        return Some(shortened);
+    }
+    Some(output)
+}
+
+/// Shortens tool input (a command, a path) for display without changing
+/// its characters: unlike prose, a command must read exactly as it runs.
+fn tool_input_text(text: &str, max_len: usize) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first_line = lines.next()?;
+    let more_lines = lines.count();
+    let mut output: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if output.chars().count() > max_len {
+        output = output.chars().take(max_len.saturating_sub(1)).collect();
+        output.push('\u{2026}');
+    }
+    if more_lines > 0 {
+        output.push_str(&format!(" (+{more_lines} more lines)"));
+    }
+    Some(output)
+}
+
+fn tool_label(tool_name: Option<&str>, tool_input: Option<&Value>) -> String {
+    const MAX_DETAIL_LEN: usize = 80;
+    let tool_name = tool_name.unwrap_or("Tool");
+    let detail = tool_input.and_then(|input| {
+        ["command", "file_path", "path", "pattern", "url", "description", "prompt"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .and_then(|detail| {
+                // Paths are long; their file name says enough.
+                if detail.starts_with('/') && !detail.contains(char::is_whitespace) {
+                    Some(detail.rsplit('/').next().unwrap_or(detail).to_string())
+                } else {
+                    tool_input_text(detail, MAX_DETAIL_LEN)
+                }
+            })
+    });
+    match detail {
+        Some(detail) => format!("{tool_name}: {detail}"),
+        None => tool_name.to_string(),
+    }
+}
+
+/// Counts background subagents and workflows that still run. Background
+/// shells are left out: a dev server would keep the agent "working" forever.
+fn running_background_tasks(tasks: Option<&Vec<Value>>) -> usize {
+    tasks.map_or(0, |tasks| {
+        tasks
+            .iter()
+            .filter(|task| {
+                let status = task.get("status").and_then(Value::as_str);
+                let kind = task.get("type").and_then(Value::as_str);
+                matches!(status, Some("running") | Some("pending"))
+                    && !matches!(kind, Some("shell") | Some("bash"))
+            })
+            .count()
+    })
+}
+
+/// Tools whose prompt isn't a plain yes/no, so pressing Enter for the user
+/// could pick an answer they didn't mean.
+fn has_yes_no_prompt(tool_name: Option<&str>) -> bool {
+    !matches!(tool_name, Some("AskUserQuestion") | Some("ExitPlanMode"))
+}
+
+/// Whether a reply ends by asking the user something.
+fn ends_with_question(reply: &str) -> bool {
+    reply
+        .trim_end()
+        .trim_end_matches(|character: char| matches!(character, '*' | '_' | '`' | ')' | '"'))
+        .ends_with('?')
 }
 
 /// The glyph Claude Code puts in front of the terminal title while idle.
@@ -283,6 +430,13 @@ impl Default for TerminalAgentState {
             session_id: None,
             last_event_at: now,
             resumable_session: None,
+            tools_in_flight: Vec::new(),
+            background_tasks: 0,
+            last_prompt: None,
+            last_reply: None,
+            asked_question: false,
+            awaiting_permission: false,
+            generation: 0,
             saw_busy_title: false,
         }
     }
@@ -316,16 +470,58 @@ impl TerminalAgentState {
             self.session_id = payload.session_id.clone();
         }
 
+        let mut awaiting_permission = false;
         let (status, message) = match payload.hook_event_name.as_str() {
-            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
-            | "PermissionDenied" => (TerminalAgentStatus::Working, None),
-            "PermissionRequest" => (
+            "UserPromptSubmit" => {
+                if let Some(prompt) = payload.prompt.as_deref() {
+                    self.last_prompt = display_text(prompt, MAX_DISPLAY_TEXT_LEN);
+                }
+                self.last_reply = None;
+                self.asked_question = false;
+                // A prompt queued during a turn doesn't stop running tools.
+                if self.status != TerminalAgentStatus::Working {
+                    self.tools_in_flight.clear();
+                    self.background_tasks = 0;
+                }
+                (TerminalAgentStatus::Working, None)
+            }
+            "PreToolUse" if payload.tool_name.as_deref() == Some("AskUserQuestion") => (
                 TerminalAgentStatus::WaitingForInput,
-                Some(match &payload.tool_name {
-                    Some(tool_name) => format!("Permission requested: {tool_name}"),
-                    None => "Permission requested".to_string(),
+                Some("Asked you a question".to_string()),
+            ),
+            "PreToolUse" => {
+                self.tools_in_flight.push(ToolCall {
+                    id: payload.tool_use_id.clone(),
+                    label: tool_label(payload.tool_name.as_deref(), payload.tool_input.as_ref()),
+                    started_at: now,
+                });
+                (TerminalAgentStatus::Working, None)
+            }
+            "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+                self.finish_tool_call(payload);
+                (TerminalAgentStatus::Working, None)
+            }
+            "PermissionRequest" if !has_yes_no_prompt(payload.tool_name.as_deref()) => (
+                TerminalAgentStatus::WaitingForInput,
+                Some(if payload.tool_name.as_deref() == Some("ExitPlanMode") {
+                    "Waiting for you to review the plan".to_string()
+                } else {
+                    "Asked you a question".to_string()
                 }),
             ),
+            "PermissionRequest" => {
+                awaiting_permission = true;
+                (
+                    TerminalAgentStatus::WaitingForInput,
+                    Some(match &payload.tool_name {
+                        Some(tool_name) => format!(
+                            "Permission requested: {}",
+                            tool_label(Some(tool_name), payload.tool_input.as_ref())
+                        ),
+                        None => "Permission requested".to_string(),
+                    }),
+                )
+            }
             "Notification" => match payload.notification_type.as_deref() {
                 Some("permission_prompt")
                 | Some("elicitation_dialog")
@@ -334,8 +530,11 @@ impl TerminalAgentState {
                     // `PermissionRequest` usually fires first; keep its more
                     // specific message.
                     if self.status == TerminalAgentStatus::WaitingForInput {
+                        self.last_event_at = now;
                         return false;
                     }
+                    awaiting_permission =
+                        payload.notification_type.as_deref() == Some("permission_prompt");
                     (
                         TerminalAgentStatus::WaitingForInput,
                         payload.message.clone(),
@@ -343,17 +542,46 @@ impl TerminalAgentState {
                 }
                 _ => return false,
             },
-            "Stop" => (TerminalAgentStatus::Done, None),
-            "StopFailure" => (
-                TerminalAgentStatus::Error,
-                payload.error.as_ref().map(|error| match error {
-                    Value::String(error) => error.clone(),
-                    other => other.to_string(),
-                }),
-            ),
-            "SessionStart" | "SessionEnd" => (TerminalAgentStatus::Idle, None),
+            "Stop" => {
+                self.tools_in_flight.clear();
+                if let Some(reply) = payload.last_assistant_message.as_deref() {
+                    self.last_reply = display_text(reply, MAX_DISPLAY_TEXT_LEN);
+                    self.asked_question = ends_with_question(reply);
+                }
+                self.background_tasks = running_background_tasks(payload.background_tasks.as_ref());
+                if self.background_tasks > 0 {
+                    let tasks = if self.background_tasks == 1 {
+                        "1 background task".to_string()
+                    } else {
+                        format!("{} background tasks", self.background_tasks)
+                    };
+                    (
+                        TerminalAgentStatus::Working,
+                        Some(format!("Turn ended, {tasks} still running")),
+                    )
+                } else {
+                    (TerminalAgentStatus::Done, None)
+                }
+            }
+            "StopFailure" => {
+                self.tools_in_flight.clear();
+                self.background_tasks = 0;
+                (
+                    TerminalAgentStatus::Error,
+                    payload.error.as_ref().map(|error| match error {
+                        Value::String(error) => error.clone(),
+                        other => other.to_string(),
+                    }),
+                )
+            }
+            "SessionStart" | "SessionEnd" => {
+                self.tools_in_flight.clear();
+                self.background_tasks = 0;
+                (TerminalAgentStatus::Idle, None)
+            }
             _ => return false,
         };
+        self.awaiting_permission = awaiting_permission;
 
         self.last_event_at = now;
         if self.status == status && self.message == message {
@@ -365,11 +593,84 @@ impl TerminalAgentState {
         }
         self.status = status;
         self.message = message;
+        self.generation += 1;
         true
     }
 }
 
 impl TerminalAgentState {
+    fn finish_tool_call(&mut self, payload: &AgentHookPayload) {
+        let position = match payload.tool_use_id.as_deref() {
+            Some(id) => self
+                .tools_in_flight
+                .iter()
+                .position(|call| call.id.as_deref() == Some(id)),
+            None => {
+                let label = tool_label(payload.tool_name.as_deref(), payload.tool_input.as_ref());
+                self.tools_in_flight
+                    .iter()
+                    .position(|call| call.label == label)
+            }
+        };
+        if let Some(position) = position {
+            self.tools_in_flight.remove(position);
+        }
+    }
+
+    /// Ends a turn because the agent process is gone. Returns `true` if the
+    /// status changed.
+    pub fn mark_exited(&mut self, now: DateTime<Utc>) -> bool {
+        if !matches!(
+            self.status,
+            TerminalAgentStatus::Working | TerminalAgentStatus::WaitingForInput
+        ) {
+            return false;
+        }
+        self.status = TerminalAgentStatus::Error;
+        self.message = Some("The agent exited in the middle of a turn".to_string());
+        self.changed_at = now;
+        self.generation += 1;
+        self.tools_in_flight.clear();
+        self.background_tasks = 0;
+        self.awaiting_permission = false;
+        self.saw_busy_title = false;
+        true
+    }
+
+    /// Changes whenever something shown about the agent changes, including
+    /// what doesn't change its status (a tool starting or ending).
+    pub fn display_key(&self) -> (usize, Option<String>, Option<String>, Option<String>, usize) {
+        (
+            self.tools_in_flight.len(),
+            self.tools_in_flight.first().map(|call| call.label.clone()),
+            self.last_prompt.clone(),
+            self.last_reply.clone(),
+            self.background_tasks,
+        )
+    }
+
+    /// What the agent is doing right now, e.g. "Bash: cargo test · 8m".
+    pub fn activity(&self, now: DateTime<Utc>) -> Option<String> {
+        if self.status != TerminalAgentStatus::Working {
+            return None;
+        }
+        let call = self.tools_in_flight.first()?;
+        let minutes = (now - call.started_at).num_minutes();
+        let mut activity = call.label.clone();
+        if minutes > 0 {
+            activity.push_str(&format!(" \u{00b7} {minutes}m"));
+        }
+        match self.tools_in_flight.len() {
+            0 | 1 => {}
+            2 => activity.push_str(", and 1 other tool"),
+            count => activity.push_str(&format!(", and {} other tools", count - 1)),
+        }
+        if now - call.started_at > LONG_RUNNING_TOOL_AFTER {
+            activity.push_str(", running for a long time");
+        }
+        Some(activity)
+    }
+
     /// Remembers which conversation runs in the terminal, so it can be
     /// continued after a restart. Call after [`Self::apply_hook_payload`]:
     /// only the session that owns the terminal counts. Returns `true` if the
@@ -593,7 +894,9 @@ impl TerminalAgentState {
     /// title went back to Claude Code's idle glyph during a turn, which is
     /// how an interrupted turn (Esc) looks: Claude Code fires no hook for it.
     pub fn observe_title_prefix(&mut self, prefix: Option<&str>) -> bool {
-        if self.status != TerminalAgentStatus::Working {
+        // Between turns with background work, the title legitimately shows
+        // the idle glyph.
+        if self.status != TerminalAgentStatus::Working || self.background_tasks > 0 {
             return false;
         }
         let is_idle_glyph =
@@ -617,13 +920,25 @@ impl TerminalAgentState {
         self.status = TerminalAgentStatus::Idle;
         self.message = None;
         self.changed_at = now;
+        self.generation += 1;
+        self.tools_in_flight.clear();
         self.saw_busy_title = false;
         true
     }
 
     /// Whether the agent is supposedly working but has been silent for long.
+    /// A running tool (a long build or test run) isn't silence, unless it
+    /// runs for so long that its end was probably never reported. Quiet
+    /// background work counts as stalled too: it may have finished without
+    /// a hook.
     pub fn is_stalled(&self, now: DateTime<Utc>) -> bool {
-        self.status == TerminalAgentStatus::Working && now - self.last_event_at > STALLED_AFTER
+        let tool_running = self
+            .tools_in_flight
+            .first()
+            .is_some_and(|call| now - call.started_at < LONG_RUNNING_TOOL_AFTER);
+        self.status == TerminalAgentStatus::Working
+            && !tool_running
+            && now - self.last_event_at > STALLED_AFTER
     }
 }
 
@@ -800,6 +1115,198 @@ mod tests {
             add_codex_hooks("[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"x\"\n")
                 .is_err(),
             "a config with its own hooks is left for a manual merge"
+        );
+    }
+
+    #[test]
+    fn test_background_tasks_keep_the_agent_working() {
+        let mut state = TerminalAgentState::default();
+        apply(&mut state, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#);
+        assert!(apply(
+            &mut state,
+            r#"{"hook_event_name":"Stop","session_id":"a","background_tasks":[
+                {"type":"subagent","status":"running"},
+                {"type":"shell","status":"running"},
+                {"type":"workflow","status":"completed"}
+            ]}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+        assert_eq!(state.background_tasks, 1, "shells and finished tasks don't count");
+        assert_eq!(
+            state.message.as_deref(),
+            Some("Turn ended, 1 background task still running")
+        );
+
+        // The idle glyph between turns isn't an interrupt now.
+        assert!(!state.observe_title_prefix(Some("\u{2802}")));
+        assert!(!state.observe_title_prefix(Some("\u{2733}")));
+
+        // Sitting at the prompt is normal while background work runs.
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"Notification","session_id":"a","notification_type":"idle_prompt"}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Working);
+        // If nothing reports for long, the row says the work may be over.
+        assert!(state.is_stalled(state.last_event_at + chrono::Duration::minutes(6)));
+
+        // The next turn's end reports what is left.
+        apply(&mut state, r#"{"hook_event_name":"Stop","session_id":"a","background_tasks":[]}"#);
+        assert_eq!(state.status, TerminalAgentStatus::Done);
+        assert_eq!(state.background_tasks, 0);
+    }
+
+    #[test]
+    fn test_tool_activity_and_stalls() {
+        let mut state = TerminalAgentState::default();
+        apply(&mut state, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#);
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PreToolUse","session_id":"a","tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"cargo test -p agent_ui\necho done"}}"#,
+        );
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PreToolUse","session_id":"a","tool_name":"Read","tool_use_id":"t2","tool_input":{"file_path":"/Users/me/project/src/main.rs"}}"#,
+        );
+        let started = state.tools_in_flight[0].started_at;
+        assert_eq!(
+            state.activity(started).as_deref(),
+            Some("Bash: cargo test -p agent_ui (+1 more lines), and 1 other tool")
+        );
+        let later = started + chrono::Duration::minutes(8);
+        assert_eq!(
+            state.activity(later).as_deref(),
+            Some("Bash: cargo test -p agent_ui (+1 more lines) \u{00b7} 8m, and 1 other tool")
+        );
+        assert!(
+            !state.is_stalled(later),
+            "a running tool (a long build) isn't silence"
+        );
+
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PostToolUse","session_id":"a","tool_name":"Bash","tool_use_id":"t1"}"#,
+        );
+        assert!(
+            state
+                .activity(later)
+                .is_some_and(|activity| activity.starts_with("Read: main.rs \u{00b7} "))
+        );
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PostToolUse","session_id":"a","tool_name":"Read","tool_use_id":"t2"}"#,
+        );
+        assert_eq!(state.activity(later), None);
+        assert!(state.is_stalled(state.last_event_at + chrono::Duration::minutes(6)));
+    }
+
+    #[test]
+    fn test_recap_and_questions() {
+        let mut state = TerminalAgentState::default();
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"  fix the **flaky**\n sync test "}"#,
+        );
+        assert_eq!(state.last_prompt.as_deref(), Some("fix the flaky sync test"));
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"Stop","session_id":"a","last_assistant_message":"Fixed it. Should I also update the docs?"}"#,
+        );
+        assert_eq!(state.status, TerminalAgentStatus::Done);
+        assert!(state.asked_question);
+        assert_eq!(
+            state.last_reply.as_deref(),
+            Some("Fixed it. Should I also update the docs?")
+        );
+
+        // A new turn starts a new exchange.
+        apply(&mut state, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"yes"}"#);
+        assert!(!state.asked_question);
+        assert_eq!(state.last_reply, None);
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"Stop","session_id":"a","last_assistant_message":"Done."}"#,
+        );
+        assert!(!state.asked_question);
+    }
+
+    #[test]
+    fn test_questions_and_permissions_are_told_apart() {
+        let mut state = TerminalAgentState::default();
+        apply(&mut state, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#);
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PreToolUse","session_id":"a","tool_name":"AskUserQuestion","tool_use_id":"q"}"#,
+        );
+        assert_eq!(state.status, TerminalAgentStatus::WaitingForInput);
+        assert!(!state.awaiting_permission, "a question needs an answer, not a yes/no");
+        assert!(state.tools_in_flight.is_empty());
+
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PostToolUse","session_id":"a","tool_name":"AskUserQuestion","tool_use_id":"q"}"#,
+        );
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"Bash","tool_input":{"command":"rm -rf target"}}"#,
+        );
+        assert_eq!(state.status, TerminalAgentStatus::WaitingForInput);
+        assert!(state.awaiting_permission);
+        assert_eq!(
+            state.message.as_deref(),
+            Some("Permission requested: Bash: rm -rf target")
+        );
+        assert_eq!(
+            tool_label(
+                Some("Bash"),
+                Some(&serde_json::json!({"command": "cat x > /etc/hosts\nrm -rf ~"}))
+            ),
+            "Bash: cat x > /etc/hosts (+1 more lines)",
+            "commands are shown exactly, including what follows the first line"
+        );
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PostToolUse","session_id":"a","tool_name":"Bash"}"#,
+        );
+        assert!(!state.awaiting_permission);
+    }
+
+    #[test]
+    fn test_plan_and_question_prompts_are_not_yes_no() {
+        let mut state = TerminalAgentState::default();
+        apply(&mut state, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#);
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"ExitPlanMode"}"#,
+        );
+        assert_eq!(state.status, TerminalAgentStatus::WaitingForInput);
+        assert!(!state.awaiting_permission);
+
+        // A queued prompt doesn't forget running tools.
+        apply(
+            &mut state,
+            r#"{"hook_event_name":"PreToolUse","session_id":"a","tool_name":"Bash","tool_use_id":"t"}"#,
+        );
+        apply(&mut state, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#);
+        assert_eq!(state.tools_in_flight.len(), 1);
+    }
+
+    #[test]
+    fn test_mark_exited() {
+        let mut state = TerminalAgentState::default();
+        assert!(!state.mark_exited(Utc::now()), "an idle agent may exit");
+        apply(&mut state, r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#);
+        assert!(state.mark_exited(Utc::now()));
+        assert_eq!(state.status, TerminalAgentStatus::Error);
+    }
+
+    #[test]
+    fn test_display_text() {
+        assert_eq!(display_text("  \n ", 10), None);
+        assert_eq!(display_text("## Title\n\n`code`", 50).as_deref(), Some("Title code"));
+        assert_eq!(
+            display_text("one two three four", 10).as_deref(),
+            Some("one two\u{2026}")
         );
     }
 

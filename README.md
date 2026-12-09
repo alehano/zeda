@@ -18,6 +18,9 @@ Stock Zed only knows that a terminal exists. Zeda knows what the agent inside it
 | Accent dot | The agent finished while you were looking elsewhere |
 
 - Rows show how long the agent has been in its current state (e.g. waiting for 4m), not the terminal's age.
+- Hover a row to see what the agent is doing right now (e.g. `Now: Bash: cargo test -p agent_ui · 8m`), your last prompt and the agent's last reply.
+- Statuses avoid false alarms: a turn that ends while background subagents still run stays "working"; a long-running tool (a build, a test run) is not flagged as stalled; an agent that crashes or is killed mid-turn shows as failed ("The agent exited in the middle of a turn"); a Codex permission request that Auto Review approves on its own never shows as waiting.
+- A session started before the hooks were installed shows "No status" instead of looking idle.
 - Collapsed projects show a spinner and a count of agents waiting for you, so a busy project is visible even when folded.
 - You get a system notification and a sound when an agent starts waiting for you or finishes in the background. The notification is dismissed automatically once the agent resumes.
 - Opening the terminal acknowledges a finished turn.
@@ -31,9 +34,9 @@ Status is reported by the agent itself through lifecycle hooks, not guessed from
 
 Every agent panel terminal gets `ZED_AGENT_TERMINAL_ID`, `ZED_AGENT_SOCKET` and `ZED_AGENT_CLI` in its environment. Claude Code hooks run `"$ZED_AGENT_CLI" --agent-hook`, which writes the hook payload to the instance's socket (inside the data directory, so separate instances never mix). `crates/agent_ui/src/terminal_agent_status.rs` maps events to states:
 
-- `UserPromptSubmit`, `PreToolUse`, `PostToolUse` → working
-- `PermissionRequest`, `Notification` (`permission_prompt`, `elicitation_dialog`, `agent_needs_input`) → waiting for you
-- `Stop` → done
+- `UserPromptSubmit`, `PreToolUse`, `PostToolUse` → working (tool calls in flight are tracked by `tool_use_id`)
+- `PermissionRequest`, `Notification` (`permission_prompt`, `elicitation_dialog`, `agent_needs_input`), `PreToolUse` of `AskUserQuestion` → waiting for you
+- `Stop` → done, or still working while `background_tasks` has running subagents or workflows (if they stay quiet for 5 minutes, the row says they may have finished)
 - `StopFailure` → error
 - `SessionStart`, `SessionEnd` → idle
 
@@ -55,6 +58,9 @@ Build and install on macOS:
 
 Above all projects, the sidebar lists every agent that needs you, in every window: agents waiting for your answer (longest wait first), failed turns, and agents that finished while you were elsewhere (newest first). Each row names its project; agents from other windows are marked and open their window on click.
 
+- Each row previews the last exchange: `"fix the flaky sync test" → Fixed it, 3 tests pass.` A turn that ends with a question for you is marked "asked a question" and sorts above other finished turns (without an extra sound).
+- Hover a row for actions: **Allow** / **Deny** answer a yes/no permission prompt without switching to the terminal (they press Enter / Escape in it, and only while the prompt is still on screen; otherwise they open the terminal), and **Not Now** puts the agent off until its state changes (for a finished turn: marks it as seen). The double check mark in the section header marks every finished turn as seen.
+- System notifications include the permission asked for or the first words of the agent's reply.
 - `cmd-alt-]` / `cmd-alt-[` (`ctrl-alt-shift-]` / `[` on Linux and Windows) jump to the next / previous agent that needs attention, from anywhere in the window.
 - Coming back to Zeda after a few minutes away shows a summary, e.g. "While you were away: 2 finished, 1 waiting for you".
 - Pressing Esc in Claude Code ends the turn without a hook; Zeda notices it from the terminal title and stops showing the agent as working. An agent that reports nothing for 5 minutes while working is flagged, in case it hung.

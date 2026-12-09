@@ -375,24 +375,91 @@ struct TerminalEntry {
     agent_status_changed_at: DateTime<Utc>,
     agent_status_message: Option<SharedString>,
     agent_stalled: bool,
+    /// What the agent panel knows about the terminal, while it is open.
+    live: Option<AgentPanelTerminalInfo>,
     highlight_positions: Vec<usize>,
+}
+
+/// Tooltip text for a status the agent can't tell: it runs, but its hooks
+/// never reported.
+const STATUS_UNAVAILABLE_MESSAGE: &str = "No status: this agent session started before the \
+    hooks were installed, or its hooks don't run. Restart the session to see its status.";
+
+/// What the agent is doing and its last exchange, for a row's tooltip.
+fn agent_details(info: &AgentPanelTerminalInfo) -> Option<SharedString> {
+    let agent_name = info
+        .agent_kind
+        .map_or("Agent", |agent_kind| agent_kind.display_name());
+    let mut lines = Vec::new();
+    if let Some(activity) = &info.agent_activity {
+        lines.push(format!("Now: {activity}"));
+    }
+    if let Some(prompt) = &info.agent_last_prompt {
+        lines.push(format!("You: {prompt}"));
+    }
+    if let Some(reply) = &info.agent_last_reply {
+        lines.push(format!("{agent_name}: {reply}"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n").into())
+}
+
+/// A one-line recap of the agent's last exchange.
+fn agent_preview(info: &AgentPanelTerminalInfo) -> Option<SharedString> {
+    match (&info.agent_last_prompt, &info.agent_last_reply) {
+        (Some(prompt), Some(reply)) => Some(format!("\u{201c}{prompt}\u{201d} \u{2192} {reply}").into()),
+        (None, Some(reply)) => Some(reply.clone()),
+        (Some(prompt), None) => Some(format!("\u{201c}{prompt}\u{201d}").into()),
+        (None, None) => None,
+    }
+}
+
+fn status_message_for(
+    info: &AgentPanelTerminalInfo,
+) -> Option<SharedString> {
+    if info.agent_stalled {
+        let minutes = (Utc::now() - info.agent_status_changed_at).num_minutes();
+        if info.agent_background_tasks > 0 {
+            return Some(
+                format!("The turn ended {minutes}m ago and its background tasks have been quiet since. They may have finished.").into(),
+            );
+        }
+        return Some(
+            format!("Working for {minutes}m without any activity from the agent. It may be stuck or was interrupted.").into(),
+        );
+    }
+    if info.agent_status_unavailable && info.agent_status == TerminalAgentStatus::Idle {
+        return Some(STATUS_UNAVAILABLE_MESSAGE.into());
+    }
+    if info.agent_asked_question && info.agent_status == TerminalAgentStatus::Done {
+        return Some("Finished with a question for you".into());
+    }
+    info.agent_status_message.clone()
 }
 
 impl TerminalEntry {
     /// The tooltip for the row's status icon.
     fn status_message(&self) -> Option<SharedString> {
-        if self.agent_stalled {
-            let minutes = (Utc::now() - self.agent_status_changed_at).num_minutes();
-            return Some(
-                format!("Working for {minutes}m without any activity from the agent. It may be stuck or was interrupted.").into(),
-            );
+        match &self.live {
+            Some(info) => status_message_for(info),
+            None => self.agent_status_message.clone(),
         }
-        self.agent_status_message.clone()
+    }
+
+    fn details(&self) -> Option<SharedString> {
+        self.live.as_ref().and_then(agent_details)
+    }
+
+    fn is_status_unavailable(&self) -> bool {
+        self.agent_status == TerminalAgentStatus::Idle
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|info| info.agent_status_unavailable)
     }
 
     /// How the agent running in this terminal is shown in the sidebar.
     fn thread_status(&self) -> AgentThreadStatus {
-        if self.agent_stalled {
+        if self.agent_stalled || self.is_status_unavailable() {
             return AgentThreadStatus::Unconfirmed;
         }
         match self.agent_status {
@@ -537,6 +604,8 @@ enum AttentionReason {
     Waiting,
     /// The turn failed. The oldest failure comes first.
     Error,
+    /// Finished with a question for the user. The newest comes first.
+    Question,
     /// Finished while the user was elsewhere. The newest comes first.
     Finished,
 }
@@ -564,8 +633,23 @@ struct OtherWindowAgent {
     title: SharedString,
     status: AgentThreadStatus,
     status_message: Option<SharedString>,
+    info: AgentPanelTerminalInfo,
     window: AnyWindowHandle,
     panel: WeakEntity<AgentPanel>,
+}
+
+/// Why a terminal agent belongs in "Needs Attention", if it does.
+fn terminal_attention_reason(info: &AgentPanelTerminalInfo) -> Option<AttentionReason> {
+    if info.attention_snoozed {
+        return None;
+    }
+    match info.agent_status {
+        TerminalAgentStatus::WaitingForInput => Some(AttentionReason::Waiting),
+        TerminalAgentStatus::Error => Some(AttentionReason::Error),
+        _ if info.has_notification && info.agent_asked_question => Some(AttentionReason::Question),
+        _ if info.has_notification => Some(AttentionReason::Finished),
+        _ => None,
+    }
 }
 
 impl AttentionItem {
@@ -573,7 +657,7 @@ impl AttentionItem {
         let timestamp = self.since.timestamp_millis();
         match self.reason {
             AttentionReason::Waiting | AttentionReason::Error => (self.reason, timestamp),
-            AttentionReason::Finished => (self.reason, -timestamp),
+            AttentionReason::Question | AttentionReason::Finished => (self.reason, -timestamp),
         }
     }
 
@@ -1049,6 +1133,8 @@ pub struct Sidebar {
     /// Tracks which sidebar entry is currently active (highlighted).
     active_entry: Option<ActiveEntry>,
     hovered_thread_index: Option<usize>,
+    /// The "Needs Attention" row under the mouse, by its stable id.
+    hovered_attention: Option<SharedString>,
     rename_target: Option<RenameTarget>,
     /// Threads in the database-backed regeneration path need their own loading
     /// state because they do not have a live `agent::Thread` to report it.
@@ -1259,6 +1345,7 @@ impl Sidebar {
             selection: None,
             active_entry: None,
             hovered_thread_index: None,
+            hovered_attention: None,
             rename_target: None,
             regenerating_titles: HashMap::default(),
             suppress_next_rename_edit: false,
@@ -1895,6 +1982,7 @@ impl Sidebar {
                         agent_status_message: live_info
                             .and_then(|info| info.agent_status_message.clone()),
                         agent_stalled: live_info.is_some_and(|info| info.agent_stalled),
+                        live: live_info.cloned(),
                         metadata,
                         highlight_positions: Vec::new(),
                     }
@@ -2234,11 +2322,9 @@ impl Sidebar {
             }
 
             for terminal in &terminals {
-                let reason = match terminal.agent_status {
-                    TerminalAgentStatus::WaitingForInput => Some(AttentionReason::Waiting),
-                    TerminalAgentStatus::Error => Some(AttentionReason::Error),
-                    _ if terminal.has_notification => Some(AttentionReason::Finished),
-                    _ => None,
+                let reason = match &terminal.live {
+                    Some(info) => terminal_attention_reason(info),
+                    None => None,
                 };
                 if let Some(reason) = reason {
                     attention.push(AttentionItem {
@@ -7305,6 +7391,7 @@ impl Sidebar {
             .timestamp(timestamp)
             .status(status)
             .status_message(terminal.status_message())
+            .details(terminal.details())
             .notified(terminal.has_notification)
             .highlight_positions(highlight_positions)
             .selected(is_active)
@@ -8044,12 +8131,7 @@ impl Sidebar {
             .filter(|terminal| terminal.window != own_window)
             .filter_map(|terminal| {
                 let info = &terminal.info;
-                let reason = match info.agent_status {
-                    TerminalAgentStatus::WaitingForInput => AttentionReason::Waiting,
-                    TerminalAgentStatus::Error => AttentionReason::Error,
-                    _ if info.has_notification => AttentionReason::Finished,
-                    _ => return None,
-                };
+                let reason = terminal_attention_reason(info)?;
                 let status = match info.agent_status {
                     TerminalAgentStatus::WaitingForInput => {
                         AgentThreadStatus::WaitingForConfirmation
@@ -8068,7 +8150,8 @@ impl Sidebar {
                         terminal_id: info.id,
                         title,
                         status,
-                        status_message: info.agent_status_message.clone(),
+                        status_message: status_message_for(info),
+                        info: info.clone(),
                         window: terminal.window,
                         panel: terminal.panel.clone(),
                     }),
@@ -8136,6 +8219,21 @@ impl Sidebar {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.cycle_attention_impl(true, window, cx);
             }));
+        let has_finished = attention.iter().any(|item| {
+            matches!(
+                item.reason,
+                AttentionReason::Finished | AttentionReason::Question
+            )
+        });
+        let acknowledge_button = has_finished.then(|| {
+            IconButton::new("acknowledge-finished", IconName::CheckDouble)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .tooltip(Tooltip::text("Mark All Finished as Seen"))
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.acknowledge_all_finished(cx);
+                }))
+        });
         let hidden = attention.len().saturating_sub(MAX_VISIBLE);
         let waiting = attention
             .iter()
@@ -8167,6 +8265,7 @@ impl Sidebar {
                             )
                         })
                         .child(div().flex_1())
+                        .children(acknowledge_button)
                         .child(next_attention_button),
                 )
                 .children(rows)
@@ -8227,22 +8326,175 @@ impl Sidebar {
                 return gpui::Empty.into_any_element();
             }
         };
+        let info = match &item.target {
+            AttentionTarget::OtherWindow(agent) => Some(agent.info.clone()),
+            AttentionTarget::Local(ListEntry::Terminal(terminal)) => terminal.live.clone(),
+            AttentionTarget::Local(_) => None,
+        };
+        let details = info.as_ref().and_then(agent_details);
+        let preview = info.as_ref().and_then(agent_preview);
+        let awaiting_permission = info
+            .as_ref()
+            .is_some_and(|info| info.agent_awaiting_permission);
+        let terminal_id = info.as_ref().map(|info| info.id);
+        let row_id = item.stable_id();
+        let is_hovered = self.hovered_attention.as_ref() == Some(&row_id);
+        let project_label = if item.reason == AttentionReason::Question {
+            SharedString::from(format!("{} \u{00b7} asked a question", item.project_label))
+        } else {
+            item.project_label.clone()
+        };
+        let action_slot = terminal_id.filter(|_| is_hovered).map(|terminal_id| {
+            let is_finished = matches!(
+                item.reason,
+                AttentionReason::Finished | AttentionReason::Question
+            );
+            let (snooze_icon, snooze_label) = if is_finished {
+                (IconName::Check, "Mark as Seen")
+            } else {
+                (IconName::BellOff, "Not Now (until the agent's state changes)")
+            };
+            let permission: SharedString = status_message
+                .as_deref()
+                .map(|message| {
+                    message
+                        .strip_prefix("Permission requested: ")
+                        .unwrap_or(message)
+                        .to_string()
+                })
+                .unwrap_or_default()
+                .into();
+            h_flex()
+                .gap_0p5()
+                .when(awaiting_permission, |this| {
+                    this.child(
+                        IconButton::new(SharedString::from(format!("{row_id}-allow")), IconName::Check)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Success)
+                            .tooltip(Tooltip::text(format!(
+                                "Allow {permission} (presses Enter in the agent's terminal)"
+                            )))
+                            .on_click(Self::answer_permission_handler(
+                                terminal_id,
+                                true,
+                                item.clone(),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        IconButton::new(SharedString::from(format!("{row_id}-deny")), IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Error)
+                            .tooltip(Tooltip::text(
+                                "Deny (presses Escape in the agent's terminal)",
+                            ))
+                            .on_click(Self::answer_permission_handler(
+                                terminal_id,
+                                false,
+                                item.clone(),
+                                cx,
+                            )),
+                    )
+                })
+                .child(
+                    IconButton::new(SharedString::from(format!("{row_id}-snooze")), snooze_icon)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(snooze_label))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.with_attention_panel(terminal_id, cx, |panel, cx| {
+                                panel.snooze_terminal_attention(terminal_id, cx)
+                            });
+                        })),
+                )
+        });
         let item = item.clone();
-        ThreadItem::new(item.stable_id(), title)
+        ThreadItem::new(row_id.clone(), title)
             .base_bg(sidebar_bg)
             .icon(icon)
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
             .status(status)
             .status_message(status_message)
-            .notified(item.reason == AttentionReason::Finished)
-            .project_name(item.project_label.clone())
+            .details(details)
+            .preview(preview)
+            .notified(matches!(
+                item.reason,
+                AttentionReason::Finished | AttentionReason::Question
+            ))
+            .project_name(project_label)
             .timestamp(timestamp)
             .selected(is_active)
+            .hovered(is_hovered)
+            .on_hover(cx.listener(move |this, is_hovered: &bool, _window, cx| {
+                if *is_hovered {
+                    this.hovered_attention = Some(row_id.clone());
+                } else if this.hovered_attention.as_ref() == Some(&row_id) {
+                    this.hovered_attention = None;
+                }
+                cx.notify();
+            }))
+            .when_some(action_slot, |this, slot| this.action_slot(slot))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selection = None;
                 this.activate_attention_item(&item, window, cx);
             }))
             .into_any_element()
+    }
+
+    fn answer_permission_handler(
+        terminal_id: TerminalId,
+        allow: bool,
+        item: AttentionItem,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _, window, cx| {
+            let answered = this
+                .with_attention_panel(terminal_id, cx, |panel, cx| {
+                    panel.answer_terminal_permission(terminal_id, allow, cx)
+                })
+                .unwrap_or(false);
+            // The prompt is no longer on screen: show the terminal instead of
+            // typing into whatever replaced it.
+            if !answered {
+                this.activate_attention_item(&item, window, cx);
+            }
+        })
+    }
+
+    /// Runs `update` on the agent panel that owns `terminal_id`, in whichever
+    /// window it is.
+    fn with_attention_panel<R>(
+        &mut self,
+        terminal_id: TerminalId,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut AgentPanel, &mut Context<AgentPanel>) -> R,
+    ) -> Option<R> {
+        let panel = agent_ui::terminals_in_all_windows(cx)
+            .into_iter()
+            .find(|terminal| terminal.info.id == terminal_id)
+            .and_then(|terminal| terminal.panel.upgrade());
+        let result = panel.map(|panel| panel.update(cx, update));
+        // The row may leave the list without an un-hover event.
+        self.hovered_attention = None;
+        cx.notify();
+        result
+    }
+
+    /// Marks every finished turn as seen, in every window.
+    fn acknowledge_all_finished(&mut self, cx: &mut Context<Self>) {
+        let mut panels: Vec<Entity<AgentPanel>> = Vec::new();
+        for terminal in agent_ui::terminals_in_all_windows(cx) {
+            if let Some(panel) = terminal.panel.upgrade()
+                && !panels.contains(&panel)
+            {
+                panels.push(panel);
+            }
+        }
+        for panel in panels {
+            panel.update(cx, |panel, cx| panel.acknowledge_finished_terminals(cx));
+        }
+        self.contents.notified_threads.clear();
+        self.update_entries(cx);
     }
 
     fn on_next_thread(&mut self, _: &NextThread, window: &mut Window, cx: &mut Context<Self>) {
@@ -9457,6 +9709,7 @@ fn away_summary(attention: &[AttentionItem], since: DateTime<Utc>) -> Option<Str
     let count = |reason| changed().filter(|item| item.reason == reason).count();
     let parts: Vec<String> = [
         (count(AttentionReason::Finished), "finished"),
+        (count(AttentionReason::Question), "asked you a question"),
         (count(AttentionReason::Waiting), "waiting for you"),
         (count(AttentionReason::Error), "failed"),
     ]

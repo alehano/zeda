@@ -50,6 +50,8 @@ pub struct ThreadItem {
     notified: bool,
     status: AgentThreadStatus,
     status_message: Option<SharedString>,
+    details: Option<SharedString>,
+    preview: Option<SharedString>,
     selected: bool,
     focused: bool,
     hovered: bool,
@@ -84,6 +86,8 @@ impl ThreadItem {
             timestamp: "".into(),
             notified: false,
             status_message: None,
+            details: None,
+            preview: None,
             status: AgentThreadStatus::default(),
             selected: false,
             focused: false,
@@ -144,6 +148,19 @@ impl ThreadItem {
     /// permission the agent is asking for.
     pub fn status_message(mut self, message: Option<SharedString>) -> Self {
         self.status_message = message;
+        self
+    }
+
+    /// More about the thread, shown in the row's tooltip under the status
+    /// (e.g. what the agent is doing, the last prompt and reply).
+    pub fn details(mut self, details: Option<SharedString>) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// A one-line preview under the row's metadata, e.g. the agent's reply.
+    pub fn preview(mut self, preview: Option<SharedString>) -> Self {
+        self.preview = preview;
         self
     }
 
@@ -413,7 +430,8 @@ impl RenderOnce for ThreadItem {
             self.status,
             AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
         ) || (self.status == AgentThreadStatus::Unconfirmed
-            && self.status_message.is_some());
+            && self.status_message.is_some())
+            || self.details.is_some();
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -617,10 +635,26 @@ impl RenderOnce for ThreadItem {
                         }),
                 )
             })
+            .when_some(self.preview, |this, preview| {
+                this.child(
+                    h_flex()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(icon_container())
+                        .child(
+                            Label::new(preview)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                )
+            })
             .when(show_tooltip, |this| {
                 let status = self.status;
                 let status_message = self.status_message.clone();
-                this.tooltip(Tooltip::element(move |_, _| match status {
+                let details = self.details.clone();
+                this.tooltip(Tooltip::element(move |_, _| {
+                    let status_line = match status {
                     AgentThreadStatus::Error => h_flex()
                         .gap_1()
                         .child(
@@ -656,7 +690,19 @@ impl RenderOnce for ThreadItem {
                         )
                         .child(Label::new(status_message.clone().unwrap_or_default()))
                         .into_any_element(),
-                    _ => gpui::Empty.into_any_element(),
+                    _ => match status_message.clone() {
+                        Some(status_message) => Label::new(status_message).into_any_element(),
+                        None => gpui::Empty.into_any_element(),
+                    },
+                    };
+                    v_flex()
+                        .gap_1()
+                        .max_w(rems(28.))
+                        .child(status_line)
+                        .when_some(details.clone(), |this, details| {
+                            this.child(Label::new(details).size(LabelSize::Small).color(Color::Muted))
+                        })
+                        .into_any_element()
                 }))
             })
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))

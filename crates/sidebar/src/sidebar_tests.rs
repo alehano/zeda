@@ -19245,3 +19245,94 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) 
     cx.run_until_parked();
     visible_entries_as_strings(sidebar, cx)
 }
+
+#[gpui::test]
+async fn test_attention_marks_questions_and_hides_snoozed_agents(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let insert = |title: &str, cx: &mut VisualTestContext| {
+        panel
+            .update_in(cx, |panel, window, cx| {
+                panel.insert_test_terminal(title, true, window, cx)
+            })
+            .expect("test terminal should be inserted")
+    };
+    let asking = insert("Asking", cx);
+    let finished = insert("Finished", cx);
+    let waiting = insert("Waiting", cx);
+    insert("Shell", cx);
+    cx.run_until_parked();
+
+    let send_hook = |terminal_id: TerminalId, json: &str, cx: &mut VisualTestContext| {
+        cx.cx
+            .update(|cx| agent_ui::handle_terminal_agent_hook(&terminal_id.to_string(), json, cx))
+            .expect("hook should be routed");
+        cx.run_until_parked();
+    };
+    send_hook(
+        asking,
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"refactor the parser"}"#,
+        cx,
+    );
+    send_hook(
+        asking,
+        r#"{"hook_event_name":"Stop","session_id":"a","last_assistant_message":"Done. Want me to add tests too?"}"#,
+        cx,
+    );
+    send_hook(finished, r#"{"hook_event_name":"UserPromptSubmit","session_id":"b"}"#, cx);
+    send_hook(finished, r#"{"hook_event_name":"Stop","session_id":"b"}"#, cx);
+    send_hook(
+        waiting,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"c","tool_name":"Bash"}"#,
+        cx,
+    );
+
+    let attention = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .attention
+                .iter()
+                .map(|item| match &item.target {
+                    AttentionTarget::Local(ListEntry::Terminal(terminal)) => (
+                        terminal.metadata.display_title().to_string(),
+                        item.reason,
+                    ),
+                    _ => (String::new(), item.reason),
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    // A question sorts above other finished turns.
+    assert_eq!(
+        attention(cx),
+        vec![
+            ("Waiting".to_string(), AttentionReason::Waiting),
+            ("Asking".to_string(), AttentionReason::Question),
+            ("Finished".to_string(), AttentionReason::Finished),
+        ]
+    );
+    let preview = sidebar.read_with(cx, |sidebar, _cx| {
+        sidebar.contents.attention.iter().find_map(|item| match &item.target {
+            AttentionTarget::Local(ListEntry::Terminal(terminal))
+                if terminal.metadata.terminal_id == asking =>
+            {
+                terminal.live.as_ref().and_then(agent_preview)
+            }
+            _ => None,
+        })
+    });
+    assert_eq!(
+        preview.as_deref(),
+        Some("\u{201c}refactor the parser\u{201d} \u{2192} Done. Want me to add tests too?")
+    );
+
+    panel.update(cx, |panel, cx| panel.snooze_terminal_attention(waiting, cx));
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.acknowledge_all_finished(cx));
+    cx.run_until_parked();
+    assert_eq!(attention(cx), Vec::new());
+}
