@@ -69,7 +69,7 @@ Above all projects, the sidebar lists every agent that needs you, in every windo
 
 Zeda restores agent panel terminals after a restart, but a restored terminal starts a fresh shell, and `claude --continue` or `codex resume --last` pick the latest conversation in the folder, which is the wrong one when a project has several. Zeda remembers which conversation ran in each terminal (from the hooks) and, when you open the terminal again, offers it above the shell: "A Claude Code conversation was running here" with a **Resume** button that runs `claude --resume <id>` or `codex resume <id>`.
 
-The `agent.terminal_session_resume` setting picks the behavior: `"prompt"` (default) shows the button, `"auto"` resumes as soon as the terminal opens (instead of `terminal_init_command`), `"off"` starts a plain shell. Exiting the agent yourself (`/exit`, Ctrl-D) forgets the conversation; quitting Zeda doesn't.
+The `agent.terminal_session_resume` setting picks the behavior: `"prompt"` (default) shows the button, `"auto"` resumes as soon as the terminal opens (instead of `terminal_init_command`), `"off"` starts a plain shell. Exiting the agent yourself (`/exit`, Ctrl-D) forgets the conversation; quitting Zeda doesn't. For Claude Code terminals saved before Zeda remembered conversations, it looks the conversation up by the title Claude gave it (the terminal title, e.g. "✳ Fix login") in Claude's transcripts for that folder; a terminal whose title never got a conversation title (just "Claude Code") can't be matched.
 
 **Pinned and colored projects**
 

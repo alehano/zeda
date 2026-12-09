@@ -942,6 +942,106 @@ impl TerminalAgentState {
     }
 }
 
+/// Finds the Claude Code conversation a terminal ran before Zed remembered
+/// session ids, by the title Claude gave it: Claude puts that title in the
+/// terminal title and writes it into the conversation's transcript, at
+/// `<claude_dir>/projects/<working directory>/<session id>.jsonl`.
+///
+/// Reads files: call it off the main thread.
+pub fn find_claude_session_by_title(
+    claude_dir: &std::path::Path,
+    working_directories: &[std::path::PathBuf],
+    title: &str,
+) -> Option<AgentSession> {
+    use std::io::BufRead as _;
+
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    for working_directory in working_directories {
+        let project_dir = claude_dir
+            .join("projects")
+            .join(claude_project_dir_name(working_directory));
+        let Ok(entries) = std::fs::read_dir(&project_dir) else {
+            continue;
+        };
+        let mut transcripts = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .filter_map(|entry| {
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                Some((modified, entry.path()))
+            })
+            .collect::<Vec<_>>();
+        // The newest conversation with this title is the one the terminal
+        // showed last.
+        transcripts.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+        for (_, path) in transcripts {
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let has_title = std::io::BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| transcript_line_has_title(&line, title));
+            if has_title
+                && let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str())
+                && let Some(session) = AgentSession::new(TerminalAgentKind::ClaudeCode, session_id)
+            {
+                return Some(session);
+            }
+        }
+    }
+    None
+}
+
+/// Claude Code names a project's folder after its working directory, with
+/// every character other than an ASCII letter or digit replaced by `-`.
+fn claude_project_dir_name(working_directory: &std::path::Path) -> String {
+    working_directory
+        .to_string_lossy()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn transcript_line_has_title(line: &str, title: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TitleEntry {
+        #[serde(rename = "type")]
+        kind: String,
+        ai_title: Option<String>,
+        custom_title: Option<String>,
+    }
+
+    // Cheap check first: most lines are long messages.
+    if !line.contains("-title\"") {
+        return false;
+    }
+    let Ok(entry) = serde_json::from_str::<TitleEntry>(line) else {
+        return false;
+    };
+    let entry_title = match entry.kind.as_str() {
+        "ai-title" => entry.ai_title,
+        "custom-title" => entry.custom_title,
+        _ => None,
+    };
+    entry_title.is_some_and(|entry_title| entry_title.trim() == title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1081,45 @@ mod tests {
 
         let message = parse_hook_message(b"terminal-1\n{}").unwrap();
         assert_eq!(message.agent_kind, TerminalAgentKind::ClaudeCode);
+    }
+
+    #[test]
+    fn test_find_claude_session_by_title() {
+        let claude_dir = tempfile::tempdir().unwrap();
+        let working_directory = std::path::PathBuf::from("/Users/me/projects/my.app");
+        let project_dir = claude_dir
+            .path()
+            .join("projects")
+            .join("-Users-me-projects-my-app");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("11111111-aaaa.jsonl"),
+            concat!(
+                r#"{"type":"user","message":{"content":"Name it \"ai-title\" please"}}"#,
+                "\n",
+                r#"{"type":"ai-title","aiTitle":"Fix login","sessionId":"11111111-aaaa"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("22222222-bbbb.jsonl"),
+            r#"{"type":"custom-title","customTitle":"Renamed one","sessionId":"22222222-bbbb"}"#,
+        )
+        .unwrap();
+
+        let find = |title: &str| {
+            find_claude_session_by_title(
+                claude_dir.path(),
+                &[std::path::PathBuf::from("/elsewhere"), working_directory.clone()],
+                title,
+            )
+            .map(|session| session.session_id)
+        };
+        assert_eq!(find("Fix login").as_deref(), Some("11111111-aaaa"));
+        assert_eq!(find("Renamed one").as_deref(), Some("22222222-bbbb"));
+        assert_eq!(find("Fix"), None);
+        assert_eq!(find(""), None);
     }
 
     fn record(state: &mut TerminalAgentState, kind: TerminalAgentKind, json: &str) -> bool {

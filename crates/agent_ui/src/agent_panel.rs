@@ -94,7 +94,7 @@ use terminal::Event as TerminalEvent;
 use crate::terminal_agent_status::{
     AGENT_CLI_ENV_VAR, AgentHookPayload, AgentSession, SOCKET_ENV_VAR, TERMINAL_ID_ENV_VAR,
     TerminalAgentKind, TerminalAgentState, TerminalAgentStatus, add_claude_code_hooks,
-    add_codex_hooks, display_text,
+    add_codex_hooks, display_text, find_claude_session_by_title,
 };
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
@@ -3659,6 +3659,7 @@ impl AgentPanel {
         }
 
         self.register_restored_session(&metadata, cx);
+        self.recover_claude_session_by_title(&metadata, cx);
         let working_directory = self.terminal_restore_working_directory(&metadata, workspace, cx);
         let initial_title = Self::terminal_restore_initial_title(&metadata);
         self.spawn_terminal(
@@ -3674,6 +3675,74 @@ impl AgentPanel {
             window,
             cx,
         );
+    }
+
+    /// For terminals saved before Zed remembered session ids: finds the
+    /// Claude Code conversation by the title Claude put in the terminal
+    /// title, and offers to resume it.
+    fn recover_claude_session_by_title(
+        &mut self,
+        metadata: &TerminalThreadMetadata,
+        cx: &mut Context<Self>,
+    ) {
+        if metadata.agent_session.is_some()
+            || AgentSettings::get_global(cx).terminal_session_resume == TerminalSessionResume::Off
+            || !self.project.read(cx).is_local()
+        {
+            return;
+        }
+        // Claude Code titles start with a status glyph ("✳ Fix login").
+        let Some(prefix) = terminal_title_prefix(&metadata.title) else {
+            return;
+        };
+        let title = metadata.title[prefix.len()..].trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let mut working_directories = Vec::new();
+        working_directories.extend(metadata.working_directory.clone());
+        for path in metadata.folder_paths().paths() {
+            if !working_directories.contains(path) {
+                working_directories.push(path.clone());
+            }
+        }
+        let claude_dir = paths::home_dir().join(".claude");
+        let terminal_id = metadata.terminal_id;
+        cx.spawn(async move |this, cx| {
+            let session = cx
+                .background_spawn(async move {
+                    find_claude_session_by_title(&claude_dir, &working_directories, &title)
+                })
+                .await;
+            let Some(session) = session else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                log::info!(
+                    target: "zeda_attention",
+                    "terminal {terminal_id:?}: found {session:?} by its title"
+                );
+                if let Some(terminal) = this.terminals.get_mut(&terminal_id) {
+                    if terminal.restored_session.is_some()
+                        || terminal.agent_state.session_id.is_some()
+                    {
+                        return;
+                    }
+                    terminal.restored_session = Some(session);
+                    this.persist_terminal_metadata(terminal_id, cx);
+                    cx.notify();
+                } else {
+                    // Found before the terminal exists: it picks the session
+                    // up when it's created. Too late to resume on its own, so
+                    // it offers the button even in the auto mode.
+                    this.pending_restored_sessions
+                        .entry(terminal_id)
+                        .or_insert((session, false));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn register_restored_session(&mut self, metadata: &TerminalThreadMetadata, cx: &App) {
