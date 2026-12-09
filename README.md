@@ -24,7 +24,7 @@ Stock Zed only knows that a terminal exists. Zeda knows what the agent inside it
 
 Status is reported by the agent itself through lifecycle hooks, not guessed from terminal output, so it is exact. Subagents and nested agents (e.g. `claude -p` run from a tool call) don't overwrite the status of the main agent.
 
-**Setup (Claude Code):** click "Install Hooks" in the sidebar banner, or run `agent: install claude code status hooks` from the command palette, once. It adds a hook to `~/.claude/settings.json` that forwards Claude Code's lifecycle events to Zeda. The hook does nothing outside of Zeda's agent panel terminals, never prints anything and never fails, so it is safe to keep when you also use other editors. Restart running Claude Code sessions afterwards. Open agents with "New Terminal" in the agent panel.
+**Setup (Claude Code and Codex):** click "Install Hooks" in the sidebar banner, or run `agent: install claude code status hooks` from the command palette, once. It adds a hook to `~/.claude/settings.json` that forwards Claude Code's lifecycle events to Zeda, and, if Codex is set up (`~/.codex` or `$CODEX_HOME`), the same hooks to the end of `~/.codex/config.toml`. Codex asks you to approve new hooks once ("Hooks need review", or `/hooks`). A Codex config that already defines its own `hooks` is left alone; the toast shows the command to add by hand. The hook does nothing outside of Zeda's agent panel terminals, never prints anything and never fails, so it is safe to keep when you also use other editors. Restart running Claude Code sessions afterwards. Open agents with "New Terminal" in the agent panel.
 
 <details>
 <summary>How it works</summary>
@@ -59,6 +59,12 @@ Above all projects, the sidebar lists every agent that needs you, in every windo
 - Coming back to Zeda after a few minutes away shows a summary, e.g. "While you were away: 2 finished, 1 waiting for you".
 - Pressing Esc in Claude Code ends the turn without a hook; Zeda notices it from the terminal title and stops showing the agent as working. An agent that reports nothing for 5 minutes while working is flagged, in case it hung.
 
+**Continue the conversation after a restart**
+
+Zeda restores agent panel terminals after a restart, but a restored terminal starts a fresh shell, and `claude --continue` or `codex resume --last` pick the latest conversation in the folder, which is the wrong one when a project has several. Zeda remembers which conversation ran in each terminal (from the hooks) and, when you open the terminal again, offers it above the shell: "A Claude Code conversation was running here" with a **Resume** button that runs `claude --resume <id>` or `codex resume <id>`.
+
+The `agent.terminal_session_resume` setting picks the behavior: `"prompt"` (default) shows the button, `"auto"` resumes as soon as the terminal opens (instead of `terminal_init_command`), `"off"` starts a plain shell. Exiting the agent yourself (`/exit`, Ctrl-D) forgets the conversation; quitting Zeda doesn't.
+
 **Pinned and colored projects**
 
 Hover a project header and click the pin button (next to "+") to pin it to the top; right-click the header to pick one of eight colors from a row of swatches. Drag a project header onto another to reorder projects. Pinned projects come first; everything else keeps your manual order, so rows never jump around when an agent changes state. The color marks the header and every row of the project. Pins and colors follow the project into every window.
@@ -67,7 +73,7 @@ Hover a project header and click the pin button (next to "+") to pin it to the t
 
 - OSC 9 / 777 terminal notifications as a fallback for agents without hooks. The terminal parser Zed uses drops these sequences, so this needs a parser patch.
 - Status for agents in remote (SSH) projects.
-- Hooks for other CLI agents (e.g. Codex's `notify` program).
+- Hooks for CLI agents other than Claude Code and Codex.
 
 ### Staying in sync with Zed
 

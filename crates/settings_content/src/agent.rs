@@ -368,6 +368,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: ""
     pub terminal_init_command: Option<String>,
+    /// What to do with the Claude Code or Codex conversation that ran in an
+    /// agent panel terminal when the terminal is reopened after a restart.
+    ///
+    /// Default: prompt
+    pub terminal_session_resume: Option<TerminalSessionResume>,
     /// Maximum size in bytes of a terminal tool command's output that is sent
     /// to the agent, when the command didn't request specific head/tail lines.
     /// Output beyond this limit is truncated; a value of `0` discards all
@@ -680,6 +685,30 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
         "properties": properties,
         "additionalProperties": false
     })
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSessionResume {
+    /// Offer to continue the conversation with a button above the terminal.
+    #[default]
+    Prompt,
+    /// Continue the conversation as soon as the terminal opens.
+    Auto,
+    /// Start a plain shell.
+    Off,
 }
 
 #[derive(

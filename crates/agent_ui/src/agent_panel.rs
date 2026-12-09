@@ -84,14 +84,17 @@ use language::LanguageRegistry;
 use language_model::LanguageModelRegistry;
 use notifications::status_toast::StatusToast;
 use project::{Project, ProjectPath, Worktree};
-use settings::{NotifyWhenAgentWaiting, Settings, SettingsStore, update_settings_file};
+use settings::{
+    NotifyWhenAgentWaiting, Settings, SettingsStore, TerminalSessionResume, update_settings_file,
+};
 
 use search::{BufferSearchBar, buffer_search::Deploy as DeployBufferSearch};
 use terminal::Event as TerminalEvent;
 
 use crate::terminal_agent_status::{
-    AGENT_CLI_ENV_VAR, AgentHookPayload, SOCKET_ENV_VAR, TERMINAL_ID_ENV_VAR, TerminalAgentState,
-    TerminalAgentStatus, add_claude_code_hooks,
+    AGENT_CLI_ENV_VAR, AgentHookPayload, AgentSession, SOCKET_ENV_VAR, TERMINAL_ID_ENV_VAR,
+    TerminalAgentKind, TerminalAgentState, TerminalAgentStatus, add_claude_code_hooks,
+    add_codex_hooks,
 };
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
@@ -293,15 +296,32 @@ fn claude_code_settings_path() -> PathBuf {
     paths::home_dir().join(".claude").join("settings.json")
 }
 
-/// Re-reads `~/.claude/settings.json` to find out whether the status hooks
-/// are installed.
+fn codex_home_dir() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| paths::home_dir().join(".codex"))
+}
+
+/// Re-reads `~/.claude/settings.json` and, when Codex is set up,
+/// `~/.codex/config.toml` to find out whether the status hooks are installed.
 pub fn refresh_claude_code_hooks_status(cx: &mut App) {
     let settings_path = claude_code_settings_path();
+    let codex_home = codex_home_dir();
     let task = cx.background_spawn(async move {
-        std::fs::read_to_string(&settings_path)
+        let claude_installed = std::fs::read_to_string(&settings_path)
             .ok()
             .and_then(|settings| add_claude_code_hooks(&settings).ok())
-            .is_some_and(|missing_hooks| missing_hooks.is_none())
+            .is_some_and(|missing_hooks| missing_hooks.is_none());
+        // Without a Codex home there is nothing to install for Codex. A config
+        // Zed can't add hooks to doesn't count as missing either: the button
+        // wouldn't fix it.
+        let codex_installed = !codex_home.is_dir()
+            || add_codex_hooks(
+                &std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default(),
+            )
+            .map_or(true, |missing_hooks| missing_hooks.is_none());
+        claude_installed && codex_installed
     });
     cx.spawn(async move |cx| {
         let installed = task.await;
@@ -324,8 +344,10 @@ fn install_claude_code_status_hooks(
     let fs = workspace.app_state().fs.clone();
     let claude_dir = paths::home_dir().join(".claude");
     let settings_path = claude_dir.join("settings.json");
+    let codex_home = codex_home_dir();
+    let codex_config_path = codex_home.join("config.toml");
     cx.spawn_in(window, async move |workspace, cx| {
-        let result = async {
+        let claude_result = async {
             let existing = if fs.is_file(&settings_path).await {
                 fs.load(&settings_path).await?
             } else {
@@ -339,18 +361,51 @@ fn install_claude_code_status_hooks(
             anyhow::Ok(true)
         }
         .await;
+        // Codex is optional: only touch its config when it is set up.
+        let codex_result = async {
+            if !fs.is_dir(&codex_home).await {
+                return anyhow::Ok(None);
+            }
+            let existing = if fs.is_file(&codex_config_path).await {
+                fs.load(&codex_config_path).await?
+            } else {
+                String::new()
+            };
+            let Some(updated) = add_codex_hooks(&existing)? else {
+                return anyhow::Ok(Some(false));
+            };
+            fs.atomic_write(codex_config_path.clone(), updated).await?;
+            anyhow::Ok(Some(true))
+        }
+        .await;
         cx.update(|_, cx| refresh_claude_code_hooks_status(cx)).ok();
-        let message = match &result {
-            Ok(true) => format!(
+
+        let mut lines = Vec::new();
+        match &claude_result {
+            Ok(true) => lines.push(format!(
                 "Installed Claude Code status hooks in {}. Restart running Claude Code sessions to pick them up.",
                 settings_path.display()
-            ),
-            Ok(false) => "Claude Code status hooks are already installed.".to_string(),
-            Err(error) => format!(
+            )),
+            Ok(false) => lines.push("Claude Code status hooks are already installed.".to_string()),
+            Err(error) => lines.push(format!(
                 "Failed to install Claude Code status hooks in {}: {error:#}",
                 settings_path.display()
-            ),
-        };
+            )),
+        }
+        match &codex_result {
+            Ok(Some(true)) => lines.push(format!(
+                "Installed Codex status hooks in {}. Approve them in Codex under \"Hooks need review\" (or /hooks).",
+                codex_config_path.display()
+            )),
+            Ok(Some(false)) => lines.push("Codex status hooks are already installed.".to_string()),
+            Ok(None) => {}
+            Err(error) => lines.push(format!(
+                "Failed to install Codex status hooks in {}: {error:#}",
+                codex_config_path.display()
+            )),
+        }
+        let message = lines.join("\n");
+        let result = claude_result.and(codex_result.map(|_| true));
         workspace.update(cx, |workspace, cx| {
             workspace.show_toast(
                 workspace::Toast::new(
@@ -483,9 +538,12 @@ pub fn start_terminal_agent_hook_listener(cx: &mut App) {
         let listener = cx.spawn(async move |cx| {
             while let Some(message) = messages.next().await {
                 cx.update(|cx| {
-                    if let Err(error) =
-                        handle_terminal_agent_hook(&message.terminal_id, &message.payload, cx)
-                    {
+                    if let Err(error) = handle_terminal_agent_hook_from(
+                        &message.terminal_id,
+                        message.agent_kind,
+                        &message.payload,
+                        cx,
+                    ) {
                         log::debug!("ignoring agent hook event: {error:#}");
                     }
                 });
@@ -508,6 +566,16 @@ pub fn handle_terminal_agent_hook(
     payload: &str,
     cx: &mut App,
 ) -> anyhow::Result<()> {
+    handle_terminal_agent_hook_from(terminal_id, TerminalAgentKind::ClaudeCode, payload, cx)
+}
+
+/// Like [`handle_terminal_agent_hook`], for a hook sent by `agent_kind`.
+pub fn handle_terminal_agent_hook_from(
+    terminal_id: &str,
+    agent_kind: TerminalAgentKind,
+    payload: &str,
+    cx: &mut App,
+) -> anyhow::Result<()> {
     let terminal_id = TerminalId::from_key_string(terminal_id)?;
     let payload = AgentHookPayload::parse(payload)?;
     let (panel, window) = cx
@@ -519,7 +587,7 @@ pub fn handle_terminal_agent_hook(
         .with_context(|| format!("agent panel for terminal {terminal_id} was released"))?;
     window.update(cx, |_, window, cx| {
         panel.update(cx, |panel, cx| {
-            panel.apply_terminal_agent_hook(terminal_id, &payload, window, cx)
+            panel.apply_terminal_agent_hook(terminal_id, agent_kind, &payload, window, cx)
         });
     })?;
     Ok(())
@@ -1350,6 +1418,10 @@ struct AgentTerminal {
     created_at: DateTime<Utc>,
     has_notification: bool,
     agent_state: TerminalAgentState,
+    /// The conversation that ran here before Zed restarted, until the user
+    /// continues it or starts another one.
+    restored_session: Option<AgentSession>,
+    resume_prompt_dismissed: bool,
     search_bar: Option<Entity<BufferSearchBar>>,
     notification_tag: Option<NotificationTag>,
     notification_subscriptions: Vec<Subscription>,
@@ -1518,6 +1590,9 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
+    /// Conversations to offer (or, when `true`, already resumed) in
+    /// terminals that are being restored.
+    pending_restored_sessions: HashMap<TerminalId, (AgentSession, bool)>,
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1939,6 +2014,7 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
+            pending_restored_sessions: HashMap::default(),
             #[cfg(test)]
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
@@ -2461,7 +2537,7 @@ impl AgentPanel {
         // as empty and spawning a second, "initial" terminal on activation.
         self.pending_terminal_spawn = Some(terminal_id);
         let terminal_working_directory = working_directory.clone();
-        let init_command = Self::terminal_init_command(run_init_command, cx);
+        let init_command = self.spawn_init_command(terminal_id, run_init_command, cx);
         let terminal_task = self.create_terminal_shell(terminal_id, working_directory, cx);
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
@@ -2576,6 +2652,7 @@ impl AgentPanel {
     fn apply_terminal_agent_hook(
         &mut self,
         terminal_id: TerminalId,
+        agent_kind: TerminalAgentKind,
         payload: &AgentHookPayload,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2584,7 +2661,21 @@ impl AgentPanel {
             return;
         };
         let previous_status = terminal.agent_state.status;
-        if !terminal.agent_state.apply_hook_payload(payload, Utc::now()) {
+        let status_changed = terminal.agent_state.apply_hook_payload(payload, Utc::now());
+        let status = terminal.agent_state.status;
+        if terminal.agent_state.record_session(agent_kind, payload) {
+            log::info!(
+                target: "zeda_attention",
+                "terminal {terminal_id:?}: resumable session is now {:?}",
+                terminal.agent_state.resumable_session
+            );
+            // A live agent replaces whatever ran here before the restart, and
+            // an agent the user exited leaves nothing to continue.
+            terminal.restored_session = None;
+            self.persist_terminal_metadata(terminal_id, cx);
+            cx.notify();
+        }
+        if !status_changed {
             log::debug!(
                 target: "zeda_attention",
                 "terminal {terminal_id:?}: ignored {:?} hook (session {:?})",
@@ -2593,7 +2684,6 @@ impl AgentPanel {
             );
             return;
         }
-        let status = terminal.agent_state.status;
         log::info!(
             target: "zeda_attention",
             "terminal {terminal_id:?}: {:?} hook (session {:?}) {previous_status:?} -> {status:?}",
@@ -2623,6 +2713,20 @@ impl AgentPanel {
                     self.dismiss_terminal_notifications(terminal_id, cx);
                 }
             }
+        }
+    }
+
+    /// A restored terminal set to resume its conversation runs the resume
+    /// command instead of the init command: both would start an agent.
+    fn spawn_init_command(
+        &self,
+        terminal_id: TerminalId,
+        run_init_command: bool,
+        cx: &App,
+    ) -> Option<String> {
+        match self.pending_restored_sessions.get(&terminal_id) {
+            Some((session, true)) => Some(session.resume_command()),
+            _ => Self::terminal_init_command(run_init_command, cx),
         }
     }
 
@@ -2746,6 +2850,11 @@ impl AgentPanel {
         let last_known_terminal_title = initial_title
             .map(|title| title.to_string())
             .unwrap_or_default();
+        let (restored_session, resume_prompt_dismissed) =
+            match self.pending_restored_sessions.remove(&terminal_id) {
+                Some((session, resumed)) => (Some(session), resumed),
+                None => (None, false),
+            };
         let mut terminal = AgentTerminal {
             view: terminal_view,
             title_editor: None,
@@ -2758,6 +2867,8 @@ impl AgentPanel {
             created_at: created_at.unwrap_or_else(Utc::now),
             has_notification: false,
             agent_state: TerminalAgentState::default(),
+            restored_session,
+            resume_prompt_dismissed,
             search_bar: None,
             notification_tag: None,
             notification_subscriptions: Vec::new(),
@@ -2780,6 +2891,106 @@ impl AgentPanel {
         }
         cx.emit(AgentPanelEvent::EntryChanged);
         cx.notify();
+    }
+
+    fn resume_restored_session(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+            return;
+        };
+        let Some(session) = terminal.restored_session.clone() else {
+            return;
+        };
+        terminal.resume_prompt_dismissed = true;
+        let input = Self::terminal_init_command_input(session.resume_command());
+        let terminal_handle = terminal.view.read(cx).terminal().clone();
+        terminal_handle.update(cx, |terminal, _| {
+            terminal.input(input);
+        });
+        cx.notify();
+    }
+
+    fn dismiss_resume_prompt(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
+            terminal.resume_prompt_dismissed = true;
+            cx.notify();
+        }
+    }
+
+    fn render_resume_prompt(
+        &self,
+        terminal_id: TerminalId,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if AgentSettings::get_global(cx).terminal_session_resume == TerminalSessionResume::Off {
+            return None;
+        }
+        let terminal = self.terminals.get(&terminal_id)?;
+        if terminal.resume_prompt_dismissed {
+            return None;
+        }
+        let session = terminal.restored_session.as_ref()?;
+        let command = session.resume_command();
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .py(DynamicSpacing::Base06.rems(cx))
+                .px(DynamicSpacing::Base08.rems(cx))
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .bg(cx.theme().colors().toolbar_background)
+                .child(
+                    Icon::new(IconName::HistoryRerun)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Label::new(format!(
+                                "A {} conversation was running here",
+                                session.kind.display_name()
+                            ))
+                            .size(LabelSize::Small),
+                        )
+                        .child(
+                            Label::new(command.clone())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .buffer_font(cx)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    Button::new(
+                        SharedString::from(format!("resume-session-{terminal_id:?}")),
+                        "Resume",
+                    )
+                    .style(ButtonStyle::Filled)
+                    .label_size(LabelSize::Small)
+                    .tooltip(Tooltip::text(format!("Run `{command}` in this terminal")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.resume_restored_session(terminal_id, cx);
+                        if let Some(terminal) = this.terminals.get(&terminal_id) {
+                            terminal.view.focus_handle(cx).focus(window, cx);
+                        }
+                    })),
+                )
+                .child(
+                    IconButton::new(
+                        SharedString::from(format!("dismiss-resume-{terminal_id:?}")),
+                        IconName::Close,
+                    )
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Dismiss"))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.dismiss_resume_prompt(terminal_id, cx);
+                    })),
+                )
+                .into_any_element(),
+        )
     }
 
     pub fn activate_terminal(
@@ -2989,6 +3200,11 @@ impl AgentPanel {
             worktree_paths: project.worktree_paths(cx),
             remote_connection: project.remote_connection_options(cx).cloned(),
             working_directory: terminal.working_directory.clone(),
+            agent_session: terminal
+                .agent_state
+                .resumable_session
+                .clone()
+                .or_else(|| terminal.restored_session.clone()),
         })
     }
 
@@ -3010,6 +3226,7 @@ impl AgentPanel {
             return;
         }
 
+        self.register_restored_session(&metadata, cx);
         let working_directory = self.terminal_restore_working_directory(&metadata, workspace, cx);
         let initial_title = Self::terminal_restore_initial_title(&metadata);
         self.spawn_terminal(
@@ -3025,6 +3242,16 @@ impl AgentPanel {
             window,
             cx,
         );
+    }
+
+    fn register_restored_session(&mut self, metadata: &TerminalThreadMetadata, cx: &App) {
+        let Some(session) = metadata.agent_session.clone() else {
+            return;
+        };
+        let auto_resume =
+            AgentSettings::get_global(cx).terminal_session_resume == TerminalSessionResume::Auto;
+        self.pending_restored_sessions
+            .insert(metadata.terminal_id, (session, auto_resume));
     }
 
     fn restore_terminal_for_panel_load(
@@ -7204,8 +7431,12 @@ impl Render for AgentPanel {
                         .active_terminal_id()
                         .and_then(|terminal_id| self.terminals.get(&terminal_id))
                         .and_then(|terminal| terminal.search_bar.clone());
+                    let resume_prompt = self
+                        .active_terminal_id()
+                        .and_then(|terminal_id| self.render_resume_prompt(terminal_id, cx));
                     let terminal_content = v_flex()
                         .size_full()
+                        .children(resume_prompt)
                         .when_some(search_bar, |this, search_bar| {
                             this.when(!search_bar.read(cx).is_dismissed(), |this| {
                                 this.child(
@@ -7419,6 +7650,7 @@ impl AgentPanel {
             return Ok(());
         }
 
+        self.register_restored_session(&metadata, cx);
         let working_directory = self.terminal_restore_working_directory(&metadata, workspace, cx);
         let initial_title = Self::terminal_restore_initial_title(&metadata);
         self.insert_display_only_terminal(
@@ -7466,7 +7698,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let init_command = Self::terminal_init_command(run_init_command, cx);
+        let init_command = self.spawn_init_command(terminal_id, run_init_command, cx);
         let terminal = self.build_display_only_terminal(cx);
         let terminal_for_init_command = terminal.clone();
         let terminal_view = cx.new(|cx| {
@@ -8254,6 +8486,7 @@ mod tests {
         );
 
         let metadata = TerminalThreadMetadata {
+            agent_session: None,
             terminal_id: TerminalId::new(),
             title: "Dev Server".into(),
             custom_title: None,
@@ -8392,6 +8625,7 @@ mod tests {
         });
 
         let metadata = TerminalThreadMetadata {
+            agent_session: None,
             terminal_id: TerminalId::new(),
             title: "Restored Terminal".into(),
             custom_title: None,
@@ -8454,6 +8688,134 @@ mod tests {
         assert!(
             input_log.is_empty(),
             "activating an already-restored terminal should not re-run the init command, got {input_log:?}"
+        );
+    }
+
+    fn restored_terminal_metadata(session: Option<AgentSession>) -> TerminalThreadMetadata {
+        TerminalThreadMetadata {
+            agent_session: session,
+            terminal_id: TerminalId::new(),
+            title: "Restored Terminal".into(),
+            custom_title: None,
+            created_at: Utc::now(),
+            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+                "/project",
+            )])),
+            remote_connection: None,
+            working_directory: None,
+        }
+    }
+
+    #[gpui::test]
+    async fn test_restored_terminal_offers_to_resume_its_session(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let session = AgentSession::new(TerminalAgentKind::ClaudeCode, "session-1")
+            .expect("valid session id");
+        let metadata = restored_terminal_metadata(Some(session.clone()));
+        let terminal_id = metadata.terminal_id;
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.restore_test_terminal(
+                    metadata,
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .expect("test terminal should be restored");
+        cx.run_until_parked();
+
+        let terminal = panel.read_with(&cx, |panel, cx| {
+            let agent_terminal = panel.terminals.get(&terminal_id).expect("terminal exists");
+            assert_eq!(agent_terminal.restored_session.as_ref(), Some(&session));
+            assert!(!agent_terminal.resume_prompt_dismissed);
+            agent_terminal.view.read(cx).terminal().clone()
+        });
+        assert!(
+            terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .is_empty(),
+            "the prompt mode must not type anything on its own"
+        );
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.resume_restored_session(terminal_id, cx)
+        });
+        assert_eq!(
+            terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
+            vec![b"claude --resume session-1\r".to_vec()]
+        );
+
+        // Once the resumed agent reports in, the old session is no longer
+        // pending and the live one is what gets saved.
+        let payload = AgentHookPayload::parse(
+            r#"{"hook_event_name":"SessionStart","session_id":"session-1","transcript_path":"/tmp/t.jsonl"}"#,
+        )
+        .expect("valid payload");
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.apply_terminal_agent_hook(
+                terminal_id,
+                TerminalAgentKind::ClaudeCode,
+                &payload,
+                window,
+                cx,
+            )
+        });
+        panel.read_with(&cx, |panel, cx| {
+            let agent_terminal = panel.terminals.get(&terminal_id).expect("terminal exists");
+            assert_eq!(agent_terminal.restored_session, None);
+            assert_eq!(
+                panel
+                    .terminal_metadata(terminal_id, cx)
+                    .and_then(|metadata| metadata.agent_session),
+                Some(session)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_restored_terminal_auto_resumes_instead_of_init_command(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.terminal_init_command = Some("claude".to_string());
+            settings.terminal_session_resume = TerminalSessionResume::Auto;
+            AgentSettings::override_global(settings, cx);
+        });
+        let metadata = restored_terminal_metadata(AgentSession::new(
+            TerminalAgentKind::Codex,
+            "0199a213-81c0-7800-8aa1-bbab2a035a53",
+        ));
+        let terminal_id = metadata.terminal_id;
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.restore_test_terminal(
+                    metadata,
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .expect("test terminal should be restored");
+        cx.run_until_parked();
+
+        let terminal = panel.read_with(&cx, |panel, cx| {
+            let agent_terminal = panel.terminals.get(&terminal_id).expect("terminal exists");
+            assert!(
+                agent_terminal.resume_prompt_dismissed,
+                "an auto-resumed session needs no prompt"
+            );
+            agent_terminal.view.read(cx).terminal().clone()
+        });
+        assert_eq!(
+            terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
+            vec![b"codex resume 0199a213-81c0-7800-8aa1-bbab2a035a53\r".to_vec()]
         );
     }
 
@@ -8565,6 +8927,7 @@ mod tests {
         });
 
         let metadata = TerminalThreadMetadata {
+            agent_session: None,
             terminal_id: TerminalId::new(),
             title: "Restored Terminal".into(),
             custom_title: None,
@@ -11001,6 +11364,7 @@ mod tests {
         let terminal_id = TerminalId::new();
         let now = Utc::now();
         let metadata = TerminalThreadMetadata {
+            agent_session: None,
             terminal_id,
             title: "Persisted Shell Title".into(),
             custom_title: None,
@@ -11052,6 +11416,7 @@ mod tests {
         let terminal_id = TerminalId::new();
         let now = Utc::now();
         let metadata = TerminalThreadMetadata {
+            agent_session: None,
             terminal_id,
             title: "Persisted Shell Title".into(),
             custom_title: None,

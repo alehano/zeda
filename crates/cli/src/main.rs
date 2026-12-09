@@ -463,6 +463,7 @@ fn run_agent_hook() -> Result<()> {
     // Keep these in sync with `agent_ui::terminal_agent_status`.
     const TERMINAL_ID_ENV_VAR: &str = "ZED_AGENT_TERMINAL_ID";
     const SOCKET_ENV_VAR: &str = "ZED_AGENT_SOCKET";
+    const AGENT_KIND_ENV_VAR: &str = "ZED_AGENT_KIND";
 
     let (Ok(terminal_id), Ok(socket_path)) =
         (env::var(TERMINAL_ID_ENV_VAR), env::var(SOCKET_ENV_VAR))
@@ -480,6 +481,13 @@ fn run_agent_hook() -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
     let mut message = Vec::with_capacity(terminal_id.len() + 1 + payload.len());
     message.extend_from_slice(terminal_id.as_bytes());
+    if let Ok(agent_kind) = env::var(AGENT_KIND_ENV_VAR)
+        && !agent_kind.is_empty()
+        && !agent_kind.contains(char::is_whitespace)
+    {
+        message.push(b' ');
+        message.extend_from_slice(agent_kind.as_bytes());
+    }
     message.push(b'\n');
     message.extend_from_slice(&payload);
     stream.write_all(&message).ok();

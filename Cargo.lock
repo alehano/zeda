@@ -551,6 +551,7 @@ dependencies = [
  "text",
  "theme",
  "theme_settings",
+ "toml 0.9.8",
  "ui",
  "unicode-script",
  "unicode-segmentation",

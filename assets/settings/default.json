@@ -1410,6 +1410,14 @@
     //
     // Example: "terminal_init_command": "claude"
     "terminal_init_command": "",
+    // What to do with the Claude Code or Codex conversation that ran in an
+    // agent panel terminal when the terminal is reopened after a restart.
+    // Needs the agent status hooks (`agent: install claude code status hooks`).
+    //
+    // "prompt": offer to continue it with a button above the terminal.
+    // "auto": continue it as soon as the terminal opens.
+    // "off": start a plain shell.
+    "terminal_session_resume": "prompt",
     // Maximum size in bytes of a terminal tool command's output that is sent
     // to the agent, when the command didn't request specific head/tail lines.
     // Output beyond this limit is truncated; a value of 0 discards all

@@ -37,17 +37,90 @@ pub fn hook_socket_path() -> std::path::PathBuf {
     ))
 }
 
-/// A hook event received on the socket: the terminal id and the raw payload.
+/// Set by the Codex hook command, so Zed knows which agent sent a hook.
+/// Claude Code's hook command doesn't set it.
+pub const AGENT_KIND_ENV_VAR: &str = "ZED_AGENT_KIND";
+
+/// The CLI agent that reports through the hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TerminalAgentKind {
+    ClaudeCode,
+    Codex,
+}
+
+impl TerminalAgentKind {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "claude_code" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+/// An agent conversation that can be continued in a new shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSession {
+    pub kind: TerminalAgentKind,
+    pub session_id: String,
+}
+
+impl AgentSession {
+    /// Returns `None` for ids that aren't safe to type into a shell.
+    pub fn new(kind: TerminalAgentKind, session_id: &str) -> Option<Self> {
+        let is_safe = !session_id.is_empty()
+            && session_id.len() <= 128
+            && session_id
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "-_".contains(character));
+        is_safe.then(|| Self {
+            kind,
+            session_id: session_id.to_string(),
+        })
+    }
+
+    pub fn resume_command(&self) -> String {
+        match self.kind {
+            TerminalAgentKind::ClaudeCode => format!("claude --resume {}", self.session_id),
+            TerminalAgentKind::Codex => format!("codex resume {}", self.session_id),
+        }
+    }
+}
+
+/// A hook event received on the socket: the terminal id, the agent that sent
+/// it and the raw payload.
 pub struct HookMessage {
     pub terminal_id: String,
+    pub agent_kind: TerminalAgentKind,
     pub payload: String,
 }
 
 fn parse_hook_message(message: &[u8]) -> Option<HookMessage> {
     let message = std::str::from_utf8(message).ok()?;
-    let (terminal_id, payload) = message.split_once('\n')?;
+    let (header, payload) = message.split_once('\n')?;
+    let mut header = header.split_whitespace();
+    let terminal_id = header.next()?.to_string();
+    let agent_kind = header
+        .next()
+        .and_then(TerminalAgentKind::from_key)
+        .unwrap_or(TerminalAgentKind::ClaudeCode);
     Some(HookMessage {
-        terminal_id: terminal_id.trim().to_string(),
+        terminal_id,
+        agent_kind,
         payload: payload.to_string(),
     })
 }
@@ -143,9 +216,31 @@ pub struct AgentHookPayload {
     pub tool_name: Option<String>,
     #[serde(default)]
     pub error: Option<Value>,
+    /// The conversation's transcript. `Some(None)` means the agent sent
+    /// `null`: Codex does that for internal sessions (e.g. memory
+    /// consolidation) that aren't the conversation in the terminal.
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub transcript_path: Option<Option<String>>,
+    /// Why a `SessionEnd` fired.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 impl AgentHookPayload {
+    /// Whether the event comes from an agent session that has no transcript,
+    /// which never is the conversation the user is looking at.
+    pub fn is_from_internal_session(&self) -> bool {
+        matches!(self.transcript_path, Some(None))
+    }
+
     pub fn parse(payload: &str) -> anyhow::Result<Self> {
         Ok(serde_json::from_str(payload)?)
     }
@@ -164,6 +259,8 @@ pub struct TerminalAgentState {
     pub session_id: Option<String>,
     /// When the agent last reported anything, even without a status change.
     pub last_event_at: DateTime<Utc>,
+    /// The conversation to continue after Zed restarts.
+    pub resumable_session: Option<AgentSession>,
     /// Whether the terminal title showed a busy glyph during the current turn.
     saw_busy_title: bool,
 }
@@ -185,6 +282,7 @@ impl Default for TerminalAgentState {
             message: None,
             session_id: None,
             last_event_at: now,
+            resumable_session: None,
             saw_busy_title: false,
         }
     }
@@ -196,7 +294,7 @@ impl TerminalAgentState {
     pub fn apply_hook_payload(&mut self, payload: &AgentHookPayload, now: DateTime<Utc>) -> bool {
         // Subagents report through the same hooks; their lifecycle must not
         // override the status of the main agent.
-        if payload.agent_id.is_some() {
+        if payload.agent_id.is_some() || payload.is_from_internal_session() {
             return false;
         }
 
@@ -271,6 +369,57 @@ impl TerminalAgentState {
     }
 }
 
+impl TerminalAgentState {
+    /// Remembers which conversation runs in the terminal, so it can be
+    /// continued after a restart. Call after [`Self::apply_hook_payload`]:
+    /// only the session that owns the terminal counts. Returns `true` if the
+    /// remembered conversation changed.
+    pub fn record_session(&mut self, kind: TerminalAgentKind, payload: &AgentHookPayload) -> bool {
+        if payload.agent_id.is_some() {
+            return false;
+        }
+        let Some(session_id) = payload.session_id.as_deref() else {
+            return false;
+        };
+        if self.session_id.as_deref() != Some(session_id) {
+            return false;
+        }
+
+        if payload.hook_event_name == "SessionEnd" {
+            // Only a deliberate exit ends the conversation. Other reasons
+            // include the terminal going away when Zed quits.
+            let user_exited = matches!(
+                payload.reason.as_deref(),
+                Some("prompt_input_exit") | Some("logout")
+            );
+            let is_current = self
+                .resumable_session
+                .as_ref()
+                .is_some_and(|session| session.session_id == session_id);
+            if user_exited && is_current {
+                self.resumable_session = None;
+                return true;
+            }
+            return false;
+        }
+
+        if payload
+            .transcript_path
+            .as_ref()
+            .and_then(|path| path.as_deref())
+            .is_none_or(|path| path.is_empty())
+        {
+            return false;
+        }
+        let session = AgentSession::new(kind, session_id);
+        if session.is_none() || self.resumable_session == session {
+            return false;
+        }
+        self.resumable_session = session;
+        true
+    }
+}
+
 /// Claude Code hook events that Zed listens to.
 pub const CLAUDE_CODE_HOOK_EVENTS: &[&str] = &[
     "SessionStart",
@@ -292,6 +441,89 @@ pub fn claude_code_hook_command() -> String {
     format!(
         r#"[ -n "${SOCKET_ENV_VAR}" ] && [ -x "${AGENT_CLI_ENV_VAR}" ] && "${AGENT_CLI_ENV_VAR}" --agent-hook >/dev/null 2>&1; exit 0"#
     )
+}
+
+/// Codex lifecycle events that Zed listens to.
+pub const CODEX_HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PermissionRequest",
+    "Stop",
+];
+
+/// The Codex hook command: the same as Claude Code's, but it tells Zed that
+/// the hook came from Codex.
+pub fn codex_hook_command() -> String {
+    format!(
+        r#"[ -n "${SOCKET_ENV_VAR}" ] && [ -x "${AGENT_CLI_ENV_VAR}" ] && {AGENT_KIND_ENV_VAR}=codex "${AGENT_CLI_ENV_VAR}" --agent-hook >/dev/null 2>&1; exit 0"#
+    )
+}
+
+const CODEX_HOOKS_BLOCK_START: &str = "# >>> zeda agent status >>>";
+const CODEX_HOOKS_BLOCK_END: &str = "# <<< zeda agent status <<<";
+
+/// Adds Zed's hooks to the contents of a Codex `config.toml`.
+///
+/// Returns `None` when they are already installed. The file is only
+/// appended to, so the user's comments and layout stay as they are. A config
+/// that already has its own `hooks` is refused: adding tables next to them
+/// could break it.
+pub fn add_codex_hooks(config_toml: &str) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
+
+    if config_toml.contains(CODEX_HOOKS_BLOCK_START) || is_zed_hook_command(config_toml) {
+        return Ok(None);
+    }
+    let config: toml::Table = toml::from_str(config_toml).context("Codex config is not valid TOML")?;
+    if config.contains_key("hooks") {
+        anyhow::bail!(
+            "Codex config already defines `hooks`; add Zed's hooks there by hand (command: {})",
+            codex_hook_command()
+        );
+    }
+
+    let command = toml_basic_string(&codex_hook_command());
+    let mut block = String::new();
+    block.push_str(CODEX_HOOKS_BLOCK_START);
+    block.push('\n');
+    for event in CODEX_HOOK_EVENTS {
+        block.push_str(&format!(
+            "[[hooks.{event}]]\n[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = {command}\ntimeout = 10\n\n"
+        ));
+    }
+    block.push_str(CODEX_HOOKS_BLOCK_END);
+    block.push('\n');
+
+    let mut output = config_toml.to_string();
+    if !output.is_empty() {
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push('\n');
+    }
+    output.push_str(&block);
+    Ok(Some(output))
+}
+
+fn toml_basic_string(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\t' => output.push_str("\\t"),
+            character if character.is_control() => {
+                output.push_str(&format!("\\u{:04X}", character as u32))
+            }
+            character => output.push(character),
+        }
+    }
+    output.push('"');
+    output
 }
 
 fn is_zed_hook_command(command: &str) -> bool {
@@ -426,6 +658,151 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn test_parse_hook_message_with_agent_kind() {
+        let message = parse_hook_message(b"terminal-1 codex\n{}").unwrap();
+        assert_eq!(message.terminal_id, "terminal-1");
+        assert_eq!(message.agent_kind, TerminalAgentKind::Codex);
+
+        let message = parse_hook_message(b"terminal-1\n{}").unwrap();
+        assert_eq!(message.agent_kind, TerminalAgentKind::ClaudeCode);
+    }
+
+    fn record(state: &mut TerminalAgentState, kind: TerminalAgentKind, json: &str) -> bool {
+        let payload = payload(json);
+        state.apply_hook_payload(&payload, Utc::now());
+        state.record_session(kind, &payload)
+    }
+
+    #[test]
+    fn test_record_session_lifecycle() {
+        let mut state = TerminalAgentState::default();
+        let claude = TerminalAgentKind::ClaudeCode;
+        assert!(record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"SessionStart","session_id":"a","transcript_path":"/t/a.jsonl"}"#
+        ));
+        assert_eq!(
+            state.resumable_session,
+            AgentSession::new(claude, "a"),
+            "a session with a transcript can be resumed"
+        );
+        assert_eq!(
+            state.resumable_session.as_ref().unwrap().resume_command(),
+            "claude --resume a"
+        );
+        assert!(!record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","transcript_path":"/t/a.jsonl"}"#
+        ));
+
+        // A nested agent started by a tool call doesn't take over.
+        assert!(!record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"SessionStart","session_id":"nested","transcript_path":"/t/n.jsonl"}"#
+        ));
+        assert_eq!(state.resumable_session, AgentSession::new(claude, "a"));
+
+        // Quitting Zed ends the session with another reason; it stays resumable.
+        assert!(!record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"SessionEnd","session_id":"a","reason":"other"}"#
+        ));
+        assert!(state.resumable_session.is_some());
+
+        assert!(record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"SessionEnd","session_id":"a","reason":"prompt_input_exit"}"#
+        ));
+        assert_eq!(state.resumable_session, None);
+    }
+
+    #[test]
+    fn test_record_session_skips_codex_sessions_without_a_transcript() {
+        let mut state = TerminalAgentState::default();
+        let codex = TerminalAgentKind::Codex;
+        assert!(!record(
+            &mut state,
+            codex,
+            r#"{"hook_event_name":"SessionStart","session_id":"memory","transcript_path":null}"#
+        ));
+        assert_eq!(state.resumable_session, None);
+
+        let mut state = TerminalAgentState::default();
+        assert!(record(
+            &mut state,
+            codex,
+            r#"{"hook_event_name":"SessionStart","session_id":"0199a213-81c0","transcript_path":"/c/rollout.jsonl"}"#
+        ));
+        assert_eq!(
+            state.resumable_session.as_ref().unwrap().resume_command(),
+            "codex resume 0199a213-81c0"
+        );
+    }
+
+    #[test]
+    fn test_internal_codex_session_does_not_take_over() {
+        let mut state = TerminalAgentState::default();
+        let codex = TerminalAgentKind::Codex;
+        record(
+            &mut state,
+            codex,
+            r#"{"hook_event_name":"SessionStart","session_id":"main","transcript_path":"/c/r.jsonl"}"#,
+        );
+        record(
+            &mut state,
+            codex,
+            r#"{"hook_event_name":"Stop","session_id":"main","transcript_path":"/c/r.jsonl"}"#,
+        );
+        assert_eq!(state.status, TerminalAgentStatus::Done);
+
+        assert!(!apply(
+            &mut state,
+            r#"{"hook_event_name":"SessionStart","session_id":"memory","transcript_path":null}"#
+        ));
+        assert_eq!(state.status, TerminalAgentStatus::Done);
+        assert_eq!(state.session_id.as_deref(), Some("main"));
+        assert_eq!(state.resumable_session, AgentSession::new(codex, "main"));
+    }
+
+    #[test]
+    fn test_agent_session_rejects_unsafe_ids() {
+        let claude = TerminalAgentKind::ClaudeCode;
+        assert!(AgentSession::new(claude, "abc-123_DEF").is_some());
+        assert!(AgentSession::new(claude, "").is_none());
+        assert!(AgentSession::new(claude, "a; rm -rf ~").is_none());
+        assert!(AgentSession::new(claude, "$(whoami)").is_none());
+    }
+
+    #[test]
+    fn test_add_codex_hooks() {
+        let existing = "model = \"gpt-5\"\n\n[projects.\"/tmp\"]\ntrust_level = \"trusted\"";
+        let updated = add_codex_hooks(existing).unwrap().unwrap();
+        assert!(updated.starts_with(existing), "the user's config is kept as is");
+
+        let parsed: toml::Table = toml::from_str(&updated).unwrap();
+        let hooks = parsed["hooks"].as_table().unwrap();
+        for event in CODEX_HOOK_EVENTS {
+            let command = hooks[*event][0]["hooks"][0]["command"].as_str().unwrap();
+            assert_eq!(command, codex_hook_command());
+        }
+        assert!(codex_hook_command().contains("ZED_AGENT_KIND=codex"));
+
+        assert_eq!(add_codex_hooks(&updated).unwrap(), None);
+        assert!(add_codex_hooks("").unwrap().is_some());
+        assert!(add_codex_hooks("not = [valid").is_err());
+        assert!(
+            add_codex_hooks("[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"x\"\n")
+                .is_err(),
+            "a config with its own hooks is left for a manual merge"
+        );
+    }
+
     #[test]
     fn test_hook_socket_round_trip() {
         use std::io::Write as _;
