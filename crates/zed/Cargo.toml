@@ -288,7 +288,7 @@ repl = { workspace = true, features = ["test-support"] }
 # Zeda is built from the dev channel (no auto-updates from zed.dev) under its
 # own bundle identity, so it installs and runs next to a stock Zed.
 [package.metadata.bundle-dev]
-icon = ["resources/app-icon-dev@2x.png", "resources/app-icon-dev.png"]
+icon = ["resources/zeda-icon@2x.png", "resources/zeda-icon.png"]
 identifier = "dev.zeda.Zeda"
 name = "Zeda"
 category = "Developer Tool"
