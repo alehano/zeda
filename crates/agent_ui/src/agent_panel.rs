@@ -94,7 +94,7 @@ use terminal::Event as TerminalEvent;
 use crate::terminal_agent_status::{
     AGENT_CLI_ENV_VAR, AgentHookPayload, AgentSession, SOCKET_ENV_VAR, TERMINAL_ID_ENV_VAR,
     TerminalAgentKind, TerminalAgentState, TerminalAgentStatus, add_claude_code_hooks,
-    add_codex_hooks, display_text, find_claude_session_by_title,
+    add_codex_hooks, display_text, find_claude_session_by_title, find_claude_session_title,
 };
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
@@ -1499,6 +1499,11 @@ struct AgentTerminal {
     /// The conversation that ran here before Zed restarted, until the user
     /// continues it or starts another one.
     restored_session: Option<AgentSession>,
+    /// The title the agent gave the restored conversation, for the Resume
+    /// prompt.
+    restored_session_title: Option<SharedString>,
+    /// The user exited the agent: the saved conversation is gone on purpose.
+    session_forgotten: bool,
     resume_prompt_dismissed: bool,
     agent_kind: Option<TerminalAgentKind>,
     /// The state (`agent_state.generation`) the user put off.
@@ -2854,6 +2859,8 @@ impl AgentPanel {
             // A live agent replaces whatever ran here before the restart, and
             // an agent the user exited leaves nothing to continue.
             terminal.restored_session = None;
+            terminal.restored_session_title = None;
+            terminal.session_forgotten = terminal.agent_state.resumable_session.is_none();
             self.persist_terminal_metadata(terminal_id, cx);
             cx.notify();
         }
@@ -3059,6 +3066,8 @@ impl AgentPanel {
             has_notification: false,
             agent_state: TerminalAgentState::default(),
             restored_session,
+            restored_session_title: None,
+            session_forgotten: false,
             resume_prompt_dismissed,
             agent_kind: None,
             snoozed_generation: None,
@@ -3076,6 +3085,7 @@ impl AgentPanel {
         terminal.refresh_metadata(cx);
         terminal.report_started_terminal_program(terminal_id, source, cx);
         self.terminals.insert(terminal_id, terminal);
+        self.load_restored_session_title(terminal_id, cx);
         let route = (cx.weak_entity(), window.window_handle());
         cx.default_global::<TerminalAgentHookRouter>()
             .terminals
@@ -3277,11 +3287,18 @@ impl AgentPanel {
                         .flex_1()
                         .min_w_0()
                         .child(
-                            Label::new(format!(
-                                "A {} conversation was running here",
-                                session.kind.display_name()
-                            ))
-                            .size(LabelSize::Small),
+                            Label::new(match &terminal.restored_session_title {
+                                Some(title) => format!(
+                                    "{} conversation: {title}",
+                                    session.kind.display_name()
+                                ),
+                                None => format!(
+                                    "A {} conversation was running here",
+                                    session.kind.display_name()
+                                ),
+                            })
+                            .size(LabelSize::Small)
+                            .truncate(),
                         )
                         .child(
                             Label::new(command.clone())
@@ -3471,6 +3488,7 @@ impl AgentPanel {
                 TerminalAgentStatus::Working | TerminalAgentStatus::WaitingForInput
             );
             if !is_busy && terminal.agent_state.resumable_session.take().is_some() {
+                terminal.session_forgotten = true;
                 log::info!(
                     target: "zeda_attention",
                     "terminal {terminal_id:?}: agent exited, forgetting its session"
@@ -3636,7 +3654,19 @@ impl AgentPanel {
                 .agent_state
                 .resumable_session
                 .clone()
-                .or_else(|| terminal.restored_session.clone()),
+                .or_else(|| terminal.restored_session.clone())
+                .or_else(|| {
+                    // Nothing here knows the conversation (e.g. the terminal
+                    // was restored before it was saved): don't erase it.
+                    if terminal.session_forgotten {
+                        return None;
+                    }
+                    TerminalThreadMetadataStore::try_global(cx)?
+                        .read(cx)
+                        .entry(terminal_id)?
+                        .agent_session
+                        .clone()
+                }),
         })
     }
 
@@ -3677,6 +3707,40 @@ impl AgentPanel {
         );
     }
 
+    fn load_restored_session_title(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get(&terminal_id) else {
+            return;
+        };
+        let Some(session) = terminal.restored_session.clone() else {
+            return;
+        };
+        if session.kind != TerminalAgentKind::ClaudeCode
+            || terminal.restored_session_title.is_some()
+            || !self.project.read(cx).is_local()
+        {
+            return;
+        }
+        let claude_dir = paths::home_dir().join(".claude");
+        cx.spawn(async move |this, cx| {
+            let title = cx
+                .background_spawn(async move {
+                    find_claude_session_title(&claude_dir, &session.session_id)
+                })
+                .await;
+            let Some(title) = title else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(terminal) = this.terminals.get_mut(&terminal_id) {
+                    terminal.restored_session_title = Some(title.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// For terminals saved before Zed remembered session ids: finds the
     /// Claude Code conversation by the title Claude put in the terminal
     /// title, and offers to resume it.
@@ -3710,8 +3774,11 @@ impl AgentPanel {
         let terminal_id = metadata.terminal_id;
         cx.spawn(async move |this, cx| {
             let session = cx
-                .background_spawn(async move {
-                    find_claude_session_by_title(&claude_dir, &working_directories, &title)
+                .background_spawn({
+                    let title = title.clone();
+                    async move {
+                        find_claude_session_by_title(&claude_dir, &working_directories, &title)
+                    }
                 })
                 .await;
             let Some(session) = session else {
@@ -3729,6 +3796,7 @@ impl AgentPanel {
                         return;
                     }
                     terminal.restored_session = Some(session);
+                    terminal.restored_session_title = Some(title.into());
                     this.persist_terminal_metadata(terminal_id, cx);
                     cx.notify();
                 } else {
@@ -9286,7 +9354,7 @@ mod tests {
         // Once the resumed agent reports in, the old session is no longer
         // pending and the live one is what gets saved.
         let payload = AgentHookPayload::parse(
-            r#"{"hook_event_name":"SessionStart","session_id":"session-1","transcript_path":"/tmp/t.jsonl"}"#,
+            r#"{"hook_event_name":"SessionStart","source":"resume","session_id":"session-1","transcript_path":"/tmp/t.jsonl"}"#,
         )
         .expect("valid payload");
         panel.update_in(&mut cx, |panel, window, cx| {

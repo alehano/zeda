@@ -224,6 +224,10 @@ pub struct AgentHookPayload {
     /// Why a `SessionEnd` fired.
     #[serde(default)]
     pub reason: Option<String>,
+    /// How a `SessionStart` started: `startup`, `resume`, `clear` or
+    /// `compact`.
+    #[serde(default)]
+    pub source: Option<String>,
     /// Pairs a `PreToolUse` with its `PostToolUse`.
     #[serde(default)]
     pub tool_use_id: Option<String>,
@@ -712,6 +716,13 @@ impl TerminalAgentState {
         {
             return false;
         }
+        // A new or cleared session has nothing to continue yet: until the
+        // user sends it a prompt, the conversation before it stays the one
+        // to resume. Starting `claude` just to open `/resume` is common.
+        if payload.hook_event_name == "SessionStart" && payload.source.as_deref() != Some("resume")
+        {
+            return false;
+        }
         let session = AgentSession::new(kind, session_id);
         if session.is_none() || self.resumable_session == session {
             return false;
@@ -1001,6 +1012,30 @@ pub fn find_claude_session_by_title(
     None
 }
 
+/// The title Claude Code gave a conversation (the last one, if it was
+/// renamed), from its transcript in any project folder.
+///
+/// Reads files: call it off the main thread.
+pub fn find_claude_session_title(
+    claude_dir: &std::path::Path,
+    session_id: &str,
+) -> Option<String> {
+    use std::io::BufRead as _;
+
+    let file_name = format!("{session_id}.jsonl");
+    let transcript = std::fs::read_dir(claude_dir.join("projects"))
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path().join(&file_name))
+        .find(|path| path.is_file())?;
+    let file = std::fs::File::open(transcript).ok()?;
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| transcript_line_title(&line))
+        .last()
+}
+
 /// Claude Code names a project's folder after its working directory, with
 /// every character other than an ASCII letter or digit replaced by `-`.
 fn claude_project_dir_name(working_directory: &std::path::Path) -> String {
@@ -1018,6 +1053,10 @@ fn claude_project_dir_name(working_directory: &std::path::Path) -> String {
 }
 
 fn transcript_line_has_title(line: &str, title: &str) -> bool {
+    transcript_line_title(line).is_some_and(|entry_title| entry_title == title)
+}
+
+fn transcript_line_title(line: &str) -> Option<String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct TitleEntry {
@@ -1029,17 +1068,16 @@ fn transcript_line_has_title(line: &str, title: &str) -> bool {
 
     // Cheap check first: most lines are long messages.
     if !line.contains("-title\"") {
-        return false;
+        return None;
     }
-    let Ok(entry) = serde_json::from_str::<TitleEntry>(line) else {
-        return false;
-    };
+    let entry = serde_json::from_str::<TitleEntry>(line).ok()?;
     let entry_title = match entry.kind.as_str() {
         "ai-title" => entry.ai_title,
         "custom-title" => entry.custom_title,
         _ => None,
-    };
-    entry_title.is_some_and(|entry_title| entry_title.trim() == title)
+    }?;
+    let entry_title = entry_title.trim();
+    (!entry_title.is_empty()).then(|| entry_title.to_string())
 }
 
 #[cfg(test)]
@@ -1132,10 +1170,18 @@ mod tests {
     fn test_record_session_lifecycle() {
         let mut state = TerminalAgentState::default();
         let claude = TerminalAgentKind::ClaudeCode;
+        assert!(
+            !record(
+                &mut state,
+                claude,
+                r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"a","transcript_path":"/t/a.jsonl"}"#
+            ),
+            "a new session has nothing to resume yet"
+        );
         assert!(record(
             &mut state,
             claude,
-            r#"{"hook_event_name":"SessionStart","session_id":"a","transcript_path":"/t/a.jsonl"}"#
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","transcript_path":"/t/a.jsonl"}"#
         ));
         assert_eq!(
             state.resumable_session,
@@ -1149,7 +1195,7 @@ mod tests {
         assert!(!record(
             &mut state,
             claude,
-            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","transcript_path":"/t/a.jsonl"}"#
+            r#"{"hook_event_name":"Stop","session_id":"a","transcript_path":"/t/a.jsonl"}"#
         ));
 
         // A nested agent started by a tool call doesn't take over.
@@ -1177,6 +1223,60 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_session_keeps_the_previous_conversation() {
+        let mut state = TerminalAgentState::default();
+        let claude = TerminalAgentKind::ClaudeCode;
+        record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"old","transcript_path":"/t/old.jsonl"}"#,
+        );
+        record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"Stop","session_id":"old","transcript_path":"/t/old.jsonl"}"#,
+        );
+        // `/clear`, or a new `claude` only used to open `/resume`.
+        assert!(!record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"SessionStart","source":"clear","session_id":"new","transcript_path":"/t/new.jsonl"}"#
+        ));
+        assert_eq!(state.resumable_session, AgentSession::new(claude, "old"));
+        // Resuming a conversation counts right away.
+        assert!(record(
+            &mut state,
+            claude,
+            r#"{"hook_event_name":"SessionStart","source":"resume","session_id":"other","transcript_path":"/t/other.jsonl"}"#
+        ));
+        assert_eq!(state.resumable_session, AgentSession::new(claude, "other"));
+    }
+
+    #[test]
+    fn test_find_claude_session_title() {
+        let claude_dir = tempfile::tempdir().unwrap();
+        let project_dir = claude_dir.path().join("projects").join("-p");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("abc.jsonl"),
+            concat!(
+                r#"{"type":"ai-title","aiTitle":"First","sessionId":"abc"}"#,
+                "\n",
+                r#"{"type":"user","message":"hi"}"#,
+                "\n",
+                r#"{"type":"custom-title","customTitle":"Renamed","sessionId":"abc"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            find_claude_session_title(claude_dir.path(), "abc").as_deref(),
+            Some("Renamed")
+        );
+        assert_eq!(find_claude_session_title(claude_dir.path(), "missing"), None);
+    }
+
+    #[test]
     fn test_record_session_skips_codex_sessions_without_a_transcript() {
         let mut state = TerminalAgentState::default();
         let codex = TerminalAgentKind::Codex;
@@ -1191,7 +1291,7 @@ mod tests {
         assert!(record(
             &mut state,
             codex,
-            r#"{"hook_event_name":"SessionStart","session_id":"0199a213-81c0","transcript_path":"/c/rollout.jsonl"}"#
+            r#"{"hook_event_name":"SessionStart","source":"resume","session_id":"0199a213-81c0","transcript_path":"/c/rollout.jsonl"}"#
         ));
         assert_eq!(
             state.resumable_session.as_ref().unwrap().resume_command(),
@@ -1206,7 +1306,7 @@ mod tests {
         record(
             &mut state,
             codex,
-            r#"{"hook_event_name":"SessionStart","session_id":"main","transcript_path":"/c/r.jsonl"}"#,
+            r#"{"hook_event_name":"SessionStart","source":"resume","session_id":"main","transcript_path":"/c/r.jsonl"}"#,
         );
         record(
             &mut state,
